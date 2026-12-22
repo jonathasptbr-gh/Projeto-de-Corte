@@ -2,7 +2,7 @@ name: Deploy GitHub Pages
 
 on:
   push:
-    branches: [ "main", "claude/pwa-csv-cutting-plan-4oqkm7" ]
+    branches: [ "main" ]
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Portão: se um teste falhar, nada é publicado e o site segue na versão anterior.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: node lab/test.js
+
   deploy:
+    needs: test
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -25,13 +34,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Só o app vai ao ar (lab/ e os .md ficam de fora).
+      - name: Montar o site
+        run: |
+          mkdir _site
+          cp -r index.html manifest.json sw.js css js icons _site/
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: "."
+          path: "_site"
 
       - name: Deploy to GitHub Pages
         id: deployment

@@ -4,7 +4,7 @@ PWA offline-first de plano de corte de chapas (MDF/madeira), com otimizador de a
 
 ## Versão
 
-A cada deploy deve-se incrementar `N` em **`sw.js`** (`const CACHE = 'projeto-corte-vN'`) **e** em **`app.js`** (`const APP_VERSION = 'vN'`, exibido no cabeçalho). Os dois devem ficar iguais. Versão atual: **v136**.
+A cada deploy deve-se incrementar `N` em **`sw.js`** (`const CACHE = 'projeto-corte-vN'`) **e** em **`app.js`** (`const APP_VERSION = 'vN'`, exibido no cabeçalho). Os dois devem ficar iguais. Versão atual: **v137**.
 
 O selo de versão no topo (`#app-version`) reflete o `app.js` que a tela carregou — serve para conferir, após um deploy, se o cache do Service Worker já atualizou (número novo) ou não (número antigo).
 
@@ -17,20 +17,22 @@ Não há `package.json`, transpiler, nem bundler.
 | `index.html` | Único HTML. Define todas as abas (Peças, Cortes, Orçamento) e modais. |
 | `css/styles.css` | Todos os estilos; sem pré-processador. |
 | `js/csv.js` | Parser CSV tolerante (BOM, vírgula decimal, `;` ou `,`, dois formatos de cabeçalho). Exporta `window.CSV`. |
-| `js/optimizer.js` | Algoritmo de corte guilhotinado 2D (MaxRects/BSSF + busca por feixe). Exporta `window.Optimizer`. |
+| `js/optimizer.js` | Algoritmo de corte guilhotinado 2D (tiras por knapsack, faixas, BSSF + reconstrução de chapas). Exporta `window.Optimizer`. |
+| `js/optimizer-worker.js` | Web Worker que roda a busca: limite de tempo, estagnação, parada manual e progresso. |
 | `js/icons.js` | Ícones em **SVG inline** (paths do Material Symbols embutidos). Exporta `window.Icons` (`html`, `el`, `hydrate`). Substituiu a fonte de ícones do CDN do Google, que quebrava offline. |
 | `js/render.js` | Geração SVG das chapas com réguas e rótulos. Exporta `window.Render`. |
 | `js/budget.js` | Cálculo de orçamento (materiais, mão de obra, markup, Pix). Exporta `window.Budget`. |
 | `js/app.js` | Controlador principal: estado, UI, tabs, projetos (localStorage), import/export CSV, plano de corte. |
 | `sw.js` | Service Worker: cache offline do app shell + recepção de CSV via Web Share Target. **App shell é cache-first PURO e atômico por versão** (o `install`/`addAll` troca o cache inteiro; **não** se regrava arquivos avulsos em runtime — isso misturava versões, ex.: HTML novo + JS antigo, e quebrava o `init`). Não há mais cache de fontes/CDN: **todos os ícones são SVG local** (`js/icons.js`), então o app não faz nenhuma requisição externa. |
+| `lab/` | Testes e medições em Node (`test.js` é o portão da publicação). Não vai ao ar. |
 | `manifest.json` | PWA manifest (ícones, share target, display standalone). |
-| `.github/workflows/deploy-pages.yml` | Deploy automático no GitHub Pages ao fazer push em `main`. Usa actions nativas (`configure-pages`, `upload-pages-artifact`, `deploy-pages`). **Não usar `enablement: true`** no passo `configure-pages` — causa falha imediata do workflow. |
+| `.github/workflows/deploy-pages.yml` | Deploy automático no GitHub Pages ao fazer push em `main`. Usa actions nativas (`configure-pages`, `upload-pages-artifact`, `deploy-pages`). Antes de publicar roda **`node lab/test.js`**; se falhar, nada vai ao ar. Só `index.html`, `manifest.json`, `sw.js`, `css/`, `js/` e `icons/` são publicados — arquivo novo na raiz precisa entrar na lista do passo "Montar o site". **Não usar `enablement: true`** no passo `configure-pages` — causa falha imediata do workflow. |
 
 ## Arquitetura do app.js
 
 - **Estado** vive em `state` (referência ao `data` do projeto ativo) e em `db` (todos os projetos, persistido em `localStorage` como `projeto-corte-db-v1`).
-- **O cálculo só INICIA pelo botão** "Calcular plano" (`toggleLiveSearch` → `startLiveSearch`). Uma vez iniciado, roda continuamente (loop RAF) melhorando o resultado. Edições **não** recalculam: `markPlanStale()` apenas para uma busca em andamento (se houver), marca o plano como desatualizado e exibe um **aviso** na aba Cortes — banner `#plan-stale` + ponto `#plan-tab-dot` na aba. `updateStaleNotice()` controla a visibilidade (só aparece quando há plano calculado, ele está stale e nenhuma busca roda).
-- **`startLiveSearch()`** inicia um loop RAF via `tickLive()` que chama `Optimizer.createSearch` e vai melhorando o resultado ao longo do tempo.
+- **O cálculo só INICIA pelo botão** "Calcular plano" (`startLiveSearch`), roda no Web Worker e termina sozinho: em **60 s** (`TIME_LIMIT_MS`), quando a busca estagna, ou quando o usuário toca **"Parar e usar o melhor até agora"** no popup (`finishLiveSearch` → mensagem `stop`). O popup mostra ao vivo o melhor plano (`paintLiveBest`: chapas e peças de fora). Edições **não** recalculam: `markPlanStale()` para uma busca em andamento (se houver), marca o plano como desatualizado e exibe um **aviso** na aba Cortes — banner `#plan-stale` + ponto `#plan-tab-dot` na aba (`updateStaleNotice()`).
+- **Entrega do resultado (v137):** o worker manda `done` **direto**. Não reintroduzir espera por `requestAnimationFrame` antes de receber o plano: com a tela apagada o rAF não roda e o plano se perdia.
 - **`showResult(result)`** monta a aba Cortes: `#plan-metrics` fica **vazio** (sem cards); `#plan-breakdown` recebe **uma tabela única** (`.plan-tbl`, layout fixo) com cabeçalho `Chapas/mín | Material | Peças | Aprov.` — primeiro as linhas de **resumo por material** (classe `tbl-geral`, fundo destacado) e depois o **detalhe por chapa** (1 linha por chapa). Os cartões SVG de cada chapa vêm em `#plan-sheets` (`Render.renderSheets`).
 - **Importação NÃO calcula automaticamente** (`importAsProject`): após importar vai para a aba **Peças** (revisar); o plano só roda no botão.
 - **Projetos** ficam em `localStorage`; o plano de corte (`state.plan`) **é persistido** junto com o projeto (v86). Se o localStorage estiver cheio, `saveDb` cai em fallback sem o plano para não perder os dados de peças/estoque. Ao recarregar, se o plano salvo for compatível, é exibido imediatamente sem recalcular. Undo/redo preserva o plano calculado mas o marca como stale, pois as peças podem ter mudado.
@@ -73,90 +75,62 @@ de critério.
 Peças fora e nº de chapas continuam **antes de tudo** em qualquer prioridade —
 nenhum ganho de operação justifica gastar chapa a mais.
 
-### Peças novas no `optimizer.js`
+### Peças do `optimizer.js`
 
-- **`guillotineCost(W,H,placements,kerf)` / `operCost(res,kerf)`** — reconstroem
-  a árvore de cortes na ordem de execução mais barata e devolvem `{cuts, turns,
-  stages}`. O kerf entra na conta (cortar em X deixa o pedaço da direita em
-  X+kerf), então o vão da serra não vira "sobra a refilar". `score()` só calcula
-  isso quando a prioridade não é `area`.
+- **`guillotineCost` / `operCost`** — reconstroem a árvore de cortes e devolvem
+  `{cuts, turns, stages}`. O kerf entra na conta. Em cada região testam os dois
+  eixos com TODAS as tiras (`splitStrips`) e tiras vizinhas iguais em bloco.
 - **`packStrips(list,W,H,o,cfg)`** — empacotador por TIRAS: corta uma tira de
-  lado a lado e resolve, dentro dela, um **knapsack 1D exato** (DP com limite de
-  quantidade por tipo) nos dois eixos; apara da tira, vão abaixo de cada peça e
-  resto da chapa viram novas regiões. Trabalha em **décimos de cm inteiros**.
-  Entra na busca como **36 variantes** (`STRIP_CFGS`) no primeiro `step()`.
-  **É ele que dá aos perfis planos bons para escolher** — sem ele a prioridade
-  quase não mudava o resultado (±2%).
-- **`finishBest()`** — quando a prioridade não é `area`, finaliza o plano em três
-  variantes (`FINISH_VARIANTS`: com/sem `consolidateByFreeArea`, com/sem
-  `consolidateRemnants`) e fica com a melhor pelo critério. Sem isso o
-  pós-processamento reorganizava o layout DEPOIS da escolha e diluía o critério.
+  lado a lado e resolve, dentro dela, um **knapsack 1D exato** (`stripKnapsack`).
+  Trabalha em **décimos de cm inteiros**, arredondando peça e kerf para CIMA e
+  chapa para baixo; a peça sai na medida pedida (até a v136 27,35 virava 27,4 ou
+  27,3 no plano).
+- **`score()`** calcula sobras e custo de execução só quando o desempate lê.
+- **`finishBest()`** — acabamento em três variantes (`FINISH_VARIANTS`), com teto
+  de `FINISH_MS` (3 s); fica com a melhor pelo critério.
 
-### Efeito medido (busca completa, casos reais)
+## Busca (`createSearch`, v137)
 
-| Caso | v132 | v133 |
-|---|---|---|
-| escola (50 pç) | 89,6/87,8/68,7 · 88 cortes · 38 giros · 5 estágios | **95,3/91,7/59,1 · 81 · 32 · 3** |
-| balcão dark grey | 92,7/40,8 · 50 · 24 · 5 | **93,4/40,1 · 47 · 17 · 3** |
-| balcão oak | 80,5 · 18 · 9 · 5 | **80,5 · 17 · 6 · 3** |
-| cristaleira | 79,4 · 16 · 9 · 4 | igual, mas já na fase determinística |
+`step()` faz **um passo curto** e devolve `{improved, fast, det, totalDet}`; quem
+chama decide quando parar e pede `result()`.
 
-Nos casos reais os três perfis quase sempre **convergem para o mesmo plano** (só
-o balcão oak diferencia: 17/6 no equilibrado contra 19/7 no de área). O ganho
-veio do empacotador por tiras; o seletor é o desempate fino. Custo: o perfil
-padrão é ~25% mais lento que `area` (74 s contra 58 s na escola).
+1. **Fase rápida** — lista fixa de 417 estratégias por material (tiras, faixas,
+   encaixe guloso).
+2. **Fase profunda** (`rebuild`) — sorteia 1 a 3 chapas do melhor plano, desmonta
+   e remonta (junto das peças de fora) com tiras de valor sorteado ou encaixe
+   embaralhado; fica com o resultado se melhorar. É ela que elimina chapas e
+   encaixa peças que a lista fixa deixa de fora.
 
-87 planos (4 reais + 25 aleatórios × 3 perfis) passaram pelo validador do `lab/`
-sem nenhuma falha de kerf, guilhotina, peça fora ou veio.
+Substituiu a **busca por feixe** (beam) e a "fase extra". Medido: em 12 projetos
+o beam consumia quase todo o tempo e **não melhorou nenhum** (metade das passadas
+em todos; todas as passadas em 5). A reconstrução, em 4 s, melhorou 18 de 20
+planos da fase de tiras e tirou uma chapa inteira em 3.
 
-## Fase extra da busca (peças que sobraram)
+`offer()` decide se um plano novo entra. A tolerância de aproveitamento não é
+transitiva ("3% pior, mas mais simples" aceito várias vezes escorrega sem
+limite), então `g.ref` guarda a melhor ocupação vista e nada fica além da
+tolerância abaixo dela.
 
-`optimizer-worker.js` rodava a busca **só** até o fim das fases determinística
-(360 combinações) e **beam** (20 passadas) — a fase de **reinícios aleatórios**
-do `createSearch` (embaralha a ordem + combo aleatório) **nunca** era executada.
-Em casos com solução óbvia para um humano, isso deixava peça de fora para sempre:
-9 peças (Tb 40×140, 2× Lc 38×121,6, 5× Pc 34×86,4, Uc 86,4×121,6) numa única chapa
-184×274 (`qty` 1, veio `v`) — nenhuma das 380 estratégias fixas encaixava a 5ª
-`Pc`, e o reinício aleatório resolvia em ~60 passos (~40 ms).
+### Invariante de desempenho: nada exponencial no nº de peças
 
-Agora, **quando ainda sobram peças**, o worker continua a busca por até
-`EXTRA_MS` (10 s), parando assim que tudo encaixa (ou quando `converged`):
+Até a v136 o cálculo **travava** com peças pequenas repetidas (30 iguais: 105 s
+num servidor; 100 iguais: não terminava). A causa não era montar planos, era
+MEDI-LOS: `countGuillotineCuts`, `guillotineCost` e `isGuillotineFeasible`
+testavam toda ordem de cortes com memo por subconjunto, o que explode em grades.
 
-- **Gatilho**: `search.unplacedFeasible() > 0` **e** `search.result().unplaced.length > 0`.
-  `unplacedFeasible()` (em `optimizer.js`) conta só as peças que ainda **caberiam**
-  numa chapa vazia do grupo respeitando o veio — peça maior que a chapa nunca vai
-  entrar, então a fase extra é **pulada** (nada de gastar 10 s à toa).
-- **Parada barata**: `unplacedRaw()` (contagem no melhor de cada grupo, sem
-  pós-processamento) — o `result()` completo, que custa ~1,5 s num projeto grande,
-  só é chamado quando o bruto MELHORA.
-- **Progresso**: a fase extra reporta `extra:{ms,budget}` no `progress`; no
-  `app.js` a faixa do beam passou a ser 42→66% e a fase extra ocupa 66→80%.
+- Separar N peças exige **sempre N−1 cortes** (cada corte divide um grupo em
+  dois) — não há o que buscar. É esse o `s.cuts`.
+- Viabilidade não precisa de retrocesso: subconjunto de layout guilhotinável é
+  guilhotinável, então **qualquer** corte válido serve.
+- Só `guillotineOffcuts` (sobras exibidas) ainda é exata, e só até 20 peças.
 
-Efeito medido (app real, via Playwright): a cristaleira acima passou de
-**8 peças / 1 fora / 73,6%** para **9 peças / 0 fora / 79,4%**, +0,3 s. O projeto
-grande (43 peças, 3 materiais) não dispara a fase extra: mesmas 4 chapas, ~30 s
-antes e depois.
+`lab/test.js` cobra o tempo com 100, 300 e 999 peças.
 
 ## Bugs conhecidos no Android Chrome (S24 Ultra)
 
 ### 1. Double-tap no botão "Calcular plano"
-**Causa:** No Android Chrome, um único toque dispara `touchend` e depois `click` separadamente (~100 ms de diferença). Sem guarda, `toggleLiveSearch()` era chamado duas vezes: a primeira vez iniciava a busca, a segunda a parava imediatamente (antes de qualquer resultado aparecer). O usuário via apenas o toast "Usando o melhor plano encontrado." sem resultado algum.
-
-**Fix (v43):** Flag `recentTouch` no `touchend` com janela de 500 ms; o listener `click` retorna cedo se `recentTouch` estiver ativo.
-
-```javascript
-let recentTouch = false;
-runBtn.addEventListener('touchend', function(e) {
-  recentTouch = true;
-  setTimeout(function() { recentTouch = false; }, 500);
-  e.preventDefault();
-  toggleLiveSearch();
-}, { passive: false });
-runBtn.addEventListener('click', function() {
-  if (recentTouch) return;
-  toggleLiveSearch();
-});
-```
+Um toque dispara `touchend` e depois `click` (~100 ms). O segundo evento não pode
+iniciar nem parar nada: o botão é ignorado enquanto há busca (`liveWorker`).
 
 ### 2. Elemento `#plan-breakdown` nulo após mutação de innerHTML
 **Causa:** O Android Chrome pode desvincular elementos irmãos do DOM quando `innerHTML` é setado num nó próximo na mesma subárvore. `showResult` chamava `$('#plan-breakdown')` após setar `$('#plan-metrics').innerHTML`, recebendo `null` e lançando `Cannot set properties of null`.
@@ -218,14 +192,14 @@ contíguo de um PAR de chapas — e, ao fazer isso, espalhava a sobra: num proje
 real de 50 peças o plano chegava nessa etapa como **89,6 / 87,8 / 68,7** e saía
 dela como **89,1 / 78,7 / 78,3** (três chapas pela metade em vez de duas cheias
 e a sobra inteira na última). As etapas anteriores (`consolidateSheets`,
-`consolidateByFreeArea`, `repackMerge`) já entregavam a distribuição certa.
+`consolidateByFreeArea`) já entregavam a distribuição certa.
 
 `consolidateRemnantsSafe()` (v132) roda a etapa sobre um **snapshot** e só fica
 com o resultado quando o **perfil de ocupação** (`fillProfile()` — fração de área
 usada por chapa, da mais cheia para a mais vazia; o mesmo critério 3 do
 `better()`) **não piora** lexicograficamente, ou quando a etapa **elimina uma
-chapa** (isso sempre vale mais). É esta função que `optimize()` e
-`createSearch().result()` chamam.
+chapa** (isso sempre vale mais). É esta função que `result()`
+(via `finishPlan`) chama.
 
 **Não** basta proibir o movimento "da chapa cheia para a mais vazia" dentro do
 `consolidateRemnants`: um movimento desses pode ser o passo intermediário que
@@ -252,7 +226,8 @@ material. O otimizador recebe esse teto como `o.maxSheets` por grupo de material
 (`stock.qty`); quando o limite é atingido, as peças excedentes vão para
 **"não couberam"** (`result.unplaced`) em vez de abrir mais chapas. O teto é
 respeitado por TODOS os empacotadores (`packOnce`, `packMaxFill`, `packShelf`,
-`packBeam`, `packMaxFillBeam`) via o helper `sheetCap(o)`. `qty` ausente/0 → sem
+`packStrips`) via o helper `sheetCap(o)`; na reconstrução, `rebuild` desconta as
+chapas que ficaram. `qty` ausente/0 → sem
 limite (`Infinity`).
 
 ## Múltiplos tamanhos de chapa por material
@@ -263,13 +238,15 @@ comprimentos diferentes**. `aggregateSizes()` agrupa as linhas por dimensão
 menores são sobras de outros cortes e devem ser usadas antes de gastar uma chapa
 nova. `runCascade()` roda os empacotadores em **cascata**: empacota no menor
 tamanho (até a `qty` dele), o que **não couber cai no próximo tamanho** (maior), e
-assim por diante. `optimize` e `createSearch` usam `sizesFor(material)` +
-`runCascade` (empacotadores recebem um único `W,H` por passada; `it.__sg` por tamanho).
+assim por diante. Empacotadores recebem um único `W,H` por passada. O **veio faz
+parte do tamanho**: chapas iguais com veios diferentes são tamanhos distintos, cada
+chapa do resultado leva o seu (`s.grain`), e mover peça entre chapas no acabamento
+passa por `grainAllows()`.
 Cada tamanho carrega o **nome** do estoque (`aggregateSizes`); `runCascade` grava
 `s.stockName` em cada chapa gerada, e a numeração no resultado é por
 (material + `stockName`) — por isso o plano mostra "Chapa 1/2", "Pedaço 1/2" etc.
 
-**Chapa com material vazio NÃO conta** (igual às peças vazias): `sizesFor` só
+**Chapa com material vazio NÃO conta** (igual às peças vazias): só se
 considera chapas com o material do grupo, sem fallback para material vazio. Um
 material de peça sem nenhuma chapa correspondente → peças vão para "não couberam".
 
