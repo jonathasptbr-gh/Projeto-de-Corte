@@ -47,7 +47,7 @@
   // Serve para desligar peças sem excluí-las.
   // Versão exibida no cabeçalho. Reflete o app.js carregado na tela (útil para
   // saber se o cache do Service Worker já atualizou). Manter igual ao N de sw.js.
-  const APP_VERSION = 'v137';
+  const APP_VERSION = 'v138';
 
   const clampQty = v => Math.min(MAX_QTY, Math.max(1, Math.round(parseNum(v) || 1)));
 
@@ -112,7 +112,7 @@
       stock: Array.isArray(d.stock) && d.stock.length ? d.stock : e.stock,
       // kerf + prioridade persistem; demais configs foram removidas (ignora valores antigos)
       options: {
-        kerf: (d.options && isFinite(parseFloat(d.options.kerf))) ? parseFloat(d.options.kerf) : e.options.kerf,
+        kerf: (d.options && isFinite(parseFloat(d.options.kerf))) ? clampKerf(d.options.kerf) : e.options.kerf,
         priority: PRIORITIES[d.options && d.options.priority] ? d.options.priority : e.options.priority,
       },
       materialColors: colors,
@@ -124,7 +124,6 @@
         complexidade: dc.complexidade != null ? dc.complexidade : e.budgetCfg.complexidade,
         // daysPerPiece (v83) migra para daysPerUnit
         daysPerUnit:  dc.daysPerUnit  != null ? dc.daysPerUnit  : (dc.daysPerPiece != null ? dc.daysPerPiece : e.budgetCfg.daysPerUnit),
-        fixacaoRate:  dc.fixacaoRate  != null ? dc.fixacaoRate  : e.budgetCfg.fixacaoRate,
         entradaPct:   dc.entradaPct   != null ? dc.entradaPct   : e.budgetCfg.entradaPct,
         credit6xFee:    dc.credit6xFee    != null ? dc.credit6xFee    : e.budgetCfg.credit6xFee,
         credit12xFee:   dc.credit12xFee   != null ? dc.credit12xFee   : e.budgetCfg.credit12xFee,
@@ -177,9 +176,18 @@
     fx.price = rate != null ? rate : 0;
   }
 
+  // Dados salvos ilegíveis: guarda uma cópia antes que a próxima gravação passe
+  // por cima, e avisa (um projeto estragado não impede de abrir os outros).
+  function backupBroken(raw) {
+    try { localStorage.setItem(DB_KEY + '-corrompido-' + Date.now(), raw); } catch (e) {}
+    ui.alert('Parte dos dados salvos neste aparelho está ilegível e não pôde ser aberta. Guardei uma cópia do conteúdo original antes de continuar.',
+      { title: 'Dados danificados' });
+  }
+
   function load() {
     let parsed = null;
-    try { parsed = JSON.parse(localStorage.getItem(DB_KEY) || 'null'); } catch (e) {}
+    const raw = localStorage.getItem(DB_KEY);
+    try { parsed = JSON.parse(raw || 'null'); } catch (e) { backupBroken(raw); }
     if (parsed && Array.isArray(parsed.projects) && parsed.projects.length) {
       db = parsed;
       if (!db.budgetGlobal) {
@@ -197,7 +205,11 @@
       }
       db.moduleCategories = Array.isArray(db.moduleCategories) ? db.moduleCategories.filter(x => typeof x === 'string' && x.trim()) : DEFAULT_MODULE_CATEGORIES.slice();
       migrateFixacaoItem(); // antes do normalizeData (lê o fixacaoRate antigo cru)
-      db.projects.forEach(p => { p.data = normalizeData(p.data); });
+      let broken = false;
+      db.projects.forEach(p => {
+        try { p.data = normalizeData(p.data); } catch (e) { broken = true; p.data = emptyData(); }
+      });
+      if (broken) backupBroken(raw);
     } else {
       let old = null;
       try { old = JSON.parse(localStorage.getItem(OLD_KEY) || 'null'); } catch (e) {}
@@ -208,42 +220,116 @@
     state = activeProject().data;
   }
 
+  // Projetos excluídos nesta e nas outras janelas (ver mergeStored).
+  const DELETED_MAX = 100;
   function saveDb() {
-    const build = (withPlan) => ({
-      activeId: db.activeId,
-      budgetGlobal: db.budgetGlobal,
-      moduleCategories: db.moduleCategories,
-      projects: db.projects.map(p => ({
-        id: p.id, name: p.name, createdAt: p.createdAt, updatedAt: p.updatedAt,
-        data: withPlan ? p.data : Object.assign({}, p.data, { plan: null }),
-      })),
-    });
-    try {
-      localStorage.setItem(DB_KEY, JSON.stringify(build(true)));
-    } catch (e) {
-      // quota excedida com o plano → grava sem o plano para não perder os dados
-      try { localStorage.setItem(DB_KEY, JSON.stringify(build(false))); } catch (e2) {}
+    const write = () => localStorage.setItem(DB_KEY, JSON.stringify(Object.assign({}, db, {
+      projects: db.projects.map(p => (p === lean ? Object.assign({}, p, { data: Object.assign({}, p.data, { plan: null }) }) : p)),
+    })));
+    let lean = null; // projeto ativo gravado sem o plano (último recurso)
+    // Memória cheia: abre mão dos planos calculados, do projeto mexido há mais
+    // tempo para o mais recente, e só por último do ativo. Peças e estoque nunca
+    // são descartados.
+    const old = db.projects.filter(p => p.id !== db.activeId && p.data.plan).sort((a, b) => a.updatedAt - b.updatedAt);
+    let dropped = 0;
+    for (;;) {
+      try { write(); break; }
+      catch (e) {
+        if (old.length) { old.shift().data.plan = null; dropped++; continue; }
+        if (!lean) { lean = activeProject(); continue; }
+        warnStorage('fail', 'A memória do navegador está cheia e as últimas alterações NÃO foram salvas. Exporte o registro e exclua projetos antigos.');
+        return;
+      }
     }
+    if (lean) warnStorage('lean', 'A memória do navegador está cheia: as peças foram salvas, mas o plano deste projeto não. Ele some ao fechar o app. Exclua projetos antigos para liberar espaço.');
+    else if (dropped) toast(`Memória cheia: ${dropped} plano(s) de projetos antigos descartado(s). As peças continuam salvas.`);
+    else warned = '';
   }
-  function save() { const p = activeProject(); if (p) p.updatedAt = Date.now(); saveDb(); recordHistory(); }
+  // Um aviso por situação, para não repetir a cada tecla.
+  let warned = '';
+  function warnStorage(kind, msg) {
+    if (warned === kind) return;
+    warned = kind; ui.alert(msg, { title: 'Memória cheia' });
+  }
+  // tag: identifica um campo de texto livre; edições seguidas do mesmo campo
+  // viram UM passo do desfazer, em vez de um por letra.
+  function save(tag) {
+    clearTimeout(saveTimer); saveTimer = 0;
+    const p = activeProject(); if (p) p.updatedAt = Date.now();
+    saveDb(); recordHistory(tag);
+  }
+  // Gravação adiada, para campos que mudam a cada tecla: serializar todos os
+  // projetos a cada letra travava a digitação.
+  let saveTimer = 0, saveTag = '';
+  function saveSoon(tag) {
+    if (saveTimer && saveTag !== tag) flushSave();
+    clearTimeout(saveTimer); saveTag = tag;
+    saveTimer = setTimeout(flushSave, 400);
+  }
+  function flushSave() { if (saveTimer) save(saveTag); }
+
+  // ---------- Mais de uma janela aberta ----------
+  // O app instalado e o site no navegador usam a mesma memória. Sem isto, a
+  // última janela a gravar apagava os projetos criados na outra. O projeto aberto
+  // aqui só é trocado se ninguém estiver mexendo nele.
+  function mergeStored() {
+    let other = null;
+    try { other = JSON.parse(localStorage.getItem(DB_KEY) || 'null'); } catch (e) {}
+    if (!other || !Array.isArray(other.projects) || !other.projects.length) return;
+    const gone = new Set((db.deleted || []).concat(other.deleted || []));
+    let activeChanged = false;
+    other.projects.forEach(o => {
+      const mine = db.projects.find(p => p.id === o.id);
+      if (gone.has(o.id) || (mine && o.updatedAt <= mine.updatedAt)) return;
+      if (mine && mine.id === db.activeId && appBusy()) return;
+      const np = Object.assign({}, o, { data: normalizeData(o.data) });
+      if (mine) db.projects[db.projects.indexOf(mine)] = np; else db.projects.push(np);
+      if (o.id === db.activeId) activeChanged = true;
+    });
+    const keep = db.projects.filter(p => !gone.has(p.id) || (p.id === db.activeId && appBusy()));
+    if (!keep.length) return;
+    db.projects = keep;
+    db.deleted = Array.from(gone).filter(id => !keep.some(p => p.id === id)).slice(-DELETED_MAX);
+    if (other.budgetGlobal && Array.isArray(other.budgetGlobal.items) && !appBusy()) db.budgetGlobal = other.budgetGlobal;
+    if (Array.isArray(other.moduleCategories)) db.moduleCategories = other.moduleCategories;
+    if (!activeProject()) { db.activeId = db.projects[0].id; activeChanged = true; }
+    if (activeChanged) { state = activeProject().data; selected.clear(); renderActive(); resetHistory(); }
+    if (!$('#proj-modal').hidden) renderProjectsList();
+  }
+  // Há algo em andamento que uma recarga ou troca de dados interromperia?
+  function appBusy() {
+    const ae = document.activeElement;
+    return !!(liveWorker || saveTimer || $('.modal-overlay:not([hidden])')
+      || (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') && ae.type !== 'checkbox'));
+  }
+  window.appBusy = appBusy; // o index.html consulta antes de recarregar numa versão nova
 
   // ---------- Histórico (desfazer / refazer) ----------
   // Snapshots do projeto ativo (sem o plano). Cada save() registra um ponto;
-  // desfazer/refazer navegam por eles. O plano é preservado mas marcado como stale.
-  let history = [], histIndex = -1, restoringHistory = false;
+  // desfazer/refazer navegam por eles. O plano fica; o aviso de desatualizado
+  // aparece se as peças não forem mais as que ele usou.
+  let undoStack = [], histIndex = -1, histTag = '', restoringHistory = false;
   const HISTORY_MAX = 120;
   // Foto (budgetPhoto) fica FORA do histórico: é só um marcador e os bytes vivem
   // no IndexedDB por projeto — não deve ser afetada por desfazer/refazer.
-  function snapData() { return JSON.stringify(Object.assign({}, state, { plan: null, budgetPhoto: '' })); }
-  function resetHistory() { history = [snapData()]; histIndex = 0; updateUndoButtons(); }
-  function recordHistory() {
+  // As linhas em branco do fim são da tela, não do usuário: sem tirá-las, um
+  // passo de desfazer poderia não mudar nada.
+  function snapData() {
+    const trim = (arr, isBlank) => { let n = arr.length; while (n > 0 && isBlank(arr[n - 1])) n--; return arr.slice(0, n); };
+    return JSON.stringify(Object.assign({}, state, { plan: null, budgetPhoto: '',
+      panels: trim(state.panels, isBlankPanel), stock: trim(state.stock, isBlankStock) }));
+  }
+  function resetHistory() { undoStack = [snapData()]; histIndex = 0; histTag = ''; updateUndoButtons(); }
+  function recordHistory(tag) {
     if (restoringHistory) return;
     const snap = snapData();
-    if (history[histIndex] === snap) return;       // sem mudança real → ignora
-    history = history.slice(0, histIndex + 1);      // descarta o "refazer" pendente
-    history.push(snap);
-    if (history.length > HISTORY_MAX) history.shift();
-    histIndex = history.length - 1;
+    if (undoStack[histIndex] === snap) return;       // sem mudança real → ignora
+    undoStack = undoStack.slice(0, histIndex + 1);   // descarta o "refazer" pendente
+    if (tag && tag === histTag && histIndex > 0) undoStack[histIndex] = snap; // mesmo campo → mesmo passo
+    else undoStack.push(snap);
+    histTag = tag || '';
+    if (undoStack.length > HISTORY_MAX) undoStack.shift();
+    histIndex = undoStack.length - 1;
     updateUndoButtons();
   }
   function applySnapshot(snap) {
@@ -260,20 +346,23 @@
         saveDb();
       }
       selected.clear();
-      renderActive(); // showSavedPlan exibe o plano e reseta planStale
-      if (state.plan && state.plan.sheets && state.plan.sheets.length) {
-        planStale = true; updateStaleNotice(); // peças mudaram → plano pode estar desatualizado
-      }
+      renderActive();
     } catch (e) {}
     restoringHistory = false;
     updateUndoButtons();
   }
-  function doUndo() { if (histIndex > 0) { histIndex--; applySnapshot(history[histIndex]); toast('Desfeito'); } }
-  function doRedo() { if (histIndex < history.length - 1) { histIndex++; applySnapshot(history[histIndex]); toast('Refeito'); } }
+  function stepHistory(d, msg) {
+    flushSave();
+    if (!undoStack[histIndex + d]) return;
+    histIndex += d; histTag = '';
+    applySnapshot(undoStack[histIndex]); toast(msg);
+  }
+  const doUndo = () => stepHistory(-1, 'Desfeito');
+  const doRedo = () => stepHistory(1, 'Refeito');
   function updateUndoButtons() {
     const u = $('#undo-btn'), r = $('#redo-btn');
     if (u) u.disabled = histIndex <= 0;
-    if (r) r.disabled = histIndex >= history.length - 1;
+    if (r) r.disabled = histIndex >= undoStack.length - 1;
   }
 
   // ---------- Utilidades ----------
@@ -283,10 +372,9 @@
   const brlSplit = n => '<span class="rs"><span class="cur">R$</span><span class="val">' + brlNum(n) + '</span></span>';
   const numFmt = n => (Math.round((n || 0) * 100) / 100).toLocaleString('pt-BR');
   const fmtNum = v => (v || v === 0) ? String(v).replace('.', ',') : '';
-  const parseNum = s => { const n = parseFloat(String(s).replace(',', '.')); return isFinite(n) ? n : 0; };
+  const parseNum = (s, opts) => { const n = CSV.toNumber(s, opts); return isFinite(n) ? n : 0; };
+  const clampKerf = v => Math.min(5, Math.max(0, parseNum(v))); // negativo sobreporia peças
   const capFirst = s => { s = String(s == null ? '' : s); return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; };
-  // Seleciona todo o conteúdo ao focar (útil para editar campos numéricos).
-  function selectAllOnFocus(inp) { inp.addEventListener('focus', () => { try { inp.select(); } catch (e) {} }); }
   function attr(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
   function el(tag, cls) { const e = document.createElement(tag); if (cls) e.className = cls; return e; }
@@ -298,6 +386,13 @@
   }
 
   // ---------- Diálogos temáticos reutilizáveis (alert/confirm/prompt) ----------
+  function dialogList(lines) {
+    const ul = el('ul', 'dialog-list');
+    lines.forEach(t => { const li = el('li'); li.textContent = t; ul.appendChild(li); });
+    return ul;
+  }
+  // Enter com um botão focado aciona o PRÓPRIO botão (nunca confirma por "Cancelar").
+  const onButton = e => !!(e.target && e.target.closest && e.target.closest('button'));
   function dialog(opts) {
     opts = opts || {};
     return new Promise(resolve => {
@@ -306,11 +401,7 @@
       const head = el('div', 'dialog-head'); head.textContent = opts.title || 'Confirmar';
       const body = el('div', 'dialog-body');
       if (opts.message) { const m = el('p', 'dialog-msg'); m.textContent = opts.message; body.appendChild(m); }
-      if (Array.isArray(opts.list) && opts.list.length) {
-        const ul = el('ul', 'dialog-list');
-        opts.list.forEach(t => { const li = document.createElement('li'); li.textContent = t; ul.appendChild(li); });
-        body.appendChild(ul);
-      }
+      if (opts.list && opts.list.length) body.appendChild(dialogList(opts.list));
       let inputEl = null;
       if (opts.input) {
         inputEl = document.createElement('input'); inputEl.className = 'dialog-input';
@@ -332,7 +423,7 @@
       ov.addEventListener('click', e => { if (e.target === ov) onCancel(); });
       function onKey(e) {
         if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
-        else if (e.key === 'Enter') { e.preventDefault(); onOk(); }
+        else if (e.key === 'Enter' && !onButton(e)) { e.preventDefault(); onOk(); }
       }
       document.addEventListener('keydown', onKey);
       setTimeout(() => { (inputEl || okBtn).focus(); if (inputEl) inputEl.select(); }, 30);
@@ -401,10 +492,7 @@
   const isBlankStock = s => !(s.width > 0) && !(s.length > 0) && !String(s.material || '').trim() && !String(s.name || '').trim();
   function ensureTrailingBlank(arr, isBlank, mk) { if (!arr.length || !isBlank(arr[arr.length - 1])) arr.push(mk()); }
   const validPanels = () => state.panels.filter(p => p.length > 0 && p.width > 0);
-  const validStock = () => {
-    const v = state.stock.filter(s => s.width > 0 && s.length > 0);
-    return v.length ? v : [{ width: 184, length: 274, qty: 999, material: '', name: 'Chapa' }];
-  };
+  const validStock = () => state.stock.filter(s => s.width > 0 && s.length > 0);
 
   // Lista de materiais em ordem de aparição (peças primeiro, depois estoques).
   // O índice define o NÚMERO do material exibido no chip.
@@ -473,9 +561,11 @@
   function syncStockToMaterials() {
     const mats = [...new Set(state.panels.filter(p => p.material).map(p => p.material))];
     if (!mats.length) return;
-    const existing = {}; state.stock.forEach(s => { if (s.material) existing[s.material] = s; });
-    state.stock = mats.sort((a, b) => a.localeCompare(b, 'pt'))
-      .map(m => existing[m] || { width: 184, length: 274, qty: 99, material: m });
+    // mantém TODAS as linhas do material: retalhos e chapas inteiras convivem
+    state.stock = mats.sort((a, b) => a.localeCompare(b, 'pt')).flatMap(m => {
+      const rows = state.stock.filter(s => s.material === m);
+      return rows.length ? rows : [{ width: 184, length: 274, qty: 99, material: m }];
+    });
   }
 
   // ---------- Construtores de células ----------
@@ -484,19 +574,25 @@
     b.innerHTML = Icons.html(icon);
     b.addEventListener('click', onClick); return b;
   }
-  function numInput(val, ph, mode, onCh) {
+  // f = campo da linha; onCh devolve o valor ACEITO, que volta para a tela
+  // (senão ela mostraria 0 ou 1500 enquanto o cálculo usa 1 ou 999).
+  function numInput(f, val, ph, mode, onCh) {
     const i = document.createElement('input'); i.inputMode = mode || 'decimal'; i.placeholder = ph || '';
-    i.value = val > 0 ? fmtNum(val) : ''; i.addEventListener('change', () => onCh(i.value));
-    selectAllOnFocus(i); return i;
+    const show = v => { i.value = v > 0 ? fmtNum(v) : ''; };
+    i.dataset.f = f; show(val);
+    i.addEventListener('change', () => show(onCh(i.value)));
+    return i;
   }
-  function txtInput(val, ph, onCh) {
-    const i = document.createElement('input'); i.placeholder = ph || ''; i.value = val || '';
-    i.addEventListener('change', () => onCh(i.value)); return i;
+  function parseQtyField(v) {
+    const n = parseNum(v);
+    if (String(v).trim() !== '' && n < 1) toast('A quantidade mínima é 1. Para deixar de fora, use “Sem material”.');
+    else if (n > MAX_QTY) toast(`A quantidade máxima por linha é ${MAX_QTY}.`);
+    return clampQty(v);
   }
   // Pinta um chip de material conforme o valor atual (compartilhado pela tabela
   // e pelo popup de seleção).
   function paintMatChip(chip, cur) {
-    chip.classList.remove('empty', 'light', 'none');
+    chip.classList.remove('light', 'none');
     if (cur) {
       const col = matColor(cur);
       chip.style.background = col;
@@ -641,7 +737,7 @@
     cancelBtn.addEventListener('click', close);
     okBtn.addEventListener('click', onOk);
     ov.addEventListener('click', e => { if (e.target === ov) close(); });
-    function onKey(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } else if (e.key === 'Enter') { e.preventDefault(); onOk(); } }
+    function onKey(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } else if (e.key === 'Enter' && !onButton(e)) { e.preventDefault(); onOk(); } }
     document.addEventListener('keydown', onKey);
     setTimeout(() => { nameInp.focus(); nameInp.select(); }, 30);
   }
@@ -677,7 +773,7 @@
     });
     const list = Object.values(groups).map(g => `${g.name} · ${fmtNum(g.w)}×${fmtNum(g.l)} · ${g.qty}×`);
     const ok = await ui.confirm(
-      `Excluir este material e as ${units} peça(s) abaixo? Esta ação não pode ser desfeita.`,
+      `Excluir este material e as ${units} peça(s) abaixo?`,
       { title: 'Excluir material', danger: true, okText: 'Excluir', list });
     if (!ok) return;
     state.panels = state.panels.filter(p => p.material !== m);
@@ -685,9 +781,9 @@
     state.materials = (state.materials || []).filter(x => x !== m);
     delete state.materialColors[m]; delete state.materialNames[m];
     selected.clear();
-    save();
     renderPanels(); renderStock();
-    if (validPanels().length) markPlanStale(); else renderPlanEmpty();
+    if (validPanels().length) { markPlanStale(); refreshUnplaced(); } else renderPlanEmpty();
+    save();
     toast('Material excluído');
   }
 
@@ -699,13 +795,13 @@
     const c = p && p.material ? matColor(p.material) : '';
     return (c && c !== 'transparent') ? c : '#ffffff';
   }
-  // Fita de um lado: { w:22|45, color:'#hex' } ou null. Tolera formato antigo
-  // (booleano + p.bandColor/p.bandWidth da v52).
+  // Fita de um lado: { w:22|45, color:'#hex' } ou null. `true` = fita padrão (CSV
+  // que só marca o lado).
   function bandSpecOf(p, side) {
     const v = (p.bands || {})[side];
     if (!v) return null;
     if (typeof v === 'object') return { w: v.w === 45 ? 45 : 22, color: v.color || bandFallbackColor(p) };
-    return { w: p.bandWidth === 45 ? 45 : 22, color: p.bandColor || bandFallbackColor(p) };
+    return { w: 22, color: bandFallbackColor(p) };
   }
   function makeFitaButton(p) {
     const b = el('button', 'fita-btn'); b.type = 'button';
@@ -769,11 +865,12 @@
   }
 
   // ---------- Painéis ----------
-  function makePanelRow(p) {
+  // inUnplaced: linha do bloco "não couberam" — sem "+" nem seleção.
+  function makePanelRow(p, inUnplaced) {
     const tr = el('tr');
     // 1ª coluna: "+" para inserir acima OU checkbox de seleção (mesmo espaço)
     const tdAct = el('td', 'cell-act');
-    if (selectMode) {
+    if (inUnplaced) { /* célula vazia */ } else if (selectMode) {
       const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = selected.has(p);
       cb.addEventListener('change', () => { cb.checked ? selected.add(p) : selected.delete(p); updateSelAll(); });
       tdAct.appendChild(cb);
@@ -782,15 +879,15 @@
     }
     tr.appendChild(tdAct);
     // largura, comprimento (largura primeiro!)
-    const tdW = el('td', 'cell-num'); tdW.appendChild(numInput(p.width, 'L', 'decimal', v => onPanelField(p, 'width', v))); tr.appendChild(tdW);
-    const tdL = el('td', 'cell-num'); tdL.appendChild(numInput(p.length, 'C', 'decimal', v => onPanelField(p, 'length', v))); tr.appendChild(tdL);
+    const tdW = el('td', 'cell-num'); tdW.appendChild(numInput('width', p.width, 'L', 'decimal', v => onPanelField(p, 'width', v))); tr.appendChild(tdW);
+    const tdL = el('td', 'cell-num'); tdL.appendChild(numInput('length', p.length, 'C', 'decimal', v => onPanelField(p, 'length', v))); tr.appendChild(tdL);
     // qtd
-    const tdQ = el('td', 'cell-qty'); tdQ.appendChild(numInput(p.qty, '1', 'numeric', v => onPanelField(p, 'qty', v))); tr.appendChild(tdQ);
+    const tdQ = el('td', 'cell-qty'); tdQ.appendChild(numInput('qty', p.qty, '1', 'numeric', v => onPanelField(p, 'qty', v))); tr.appendChild(tdQ);
     // material (chip)
     const tdM = el('td', 'cell-mat'); tdM.appendChild(materialControl(p, v => onPanelField(p, 'material', v))); tr.appendChild(tdM);
     // nome da peça
     const tdN = el('td', 'cell-name');
-    const nameInp = document.createElement('input'); nameInp.placeholder = 'nome'; nameInp.value = p.name || '';
+    const nameInp = document.createElement('input'); nameInp.dataset.f = 'name'; nameInp.placeholder = 'nome'; nameInp.value = p.name || '';
     nameInp.addEventListener('change', () => { const cap = capFirst(nameInp.value.trim()); nameInp.value = cap; onPanelField(p, 'name', cap); });
     tdN.appendChild(nameInp); tr.appendChild(tdN);
     // veio (direção do grão) — toque cicla — / ↕ / ↔
@@ -802,21 +899,32 @@
     return tr;
   }
   function applyPanelField(p, f, value) {
-    if (f === 'length' || f === 'width') p[f] = parseNum(value);
+    if (f === 'length' || f === 'width') p[f] = Math.max(0, parseNum(value));
     else if (f === 'qty') p[f] = clampQty(value);
     else p[f] = String(value).trim();
   }
   // Edita um campo; com seleção rápida ativa, replica para todas selecionadas.
   function onPanelField(p, f, value) {
-    applyPanelField(p, f, value);
-    if (selectMode && selected.has(p) && selected.size > 1) {
-      selected.forEach(q => { if (q !== p) applyPanelField(q, f, value); });
-      save(); renderPanels();
-    } else if (f === 'material') {
-      // material novo/alterado → repinta chips, legenda e seletores na hora
-      save(); renderPanels(); renderStock();
-    } else { save(); afterRowEdit('panels'); }
+    if (f === 'qty') value = parseQtyField(value);
+    const bulk = selectMode && selected.has(p) && selected.size > 1;
+    (bulk ? Array.from(selected) : [p]).forEach(q => applyPanelField(q, f, value));
+    save();
+    if (f === 'material') { renderPanels(); renderStock(); refreshUnplaced(); } // repinta chips, legenda e seletores
+    else {
+      if (bulk) showBulkValue(f);
+      afterRowEdit('panels');
+    }
     if (validPanels().length) markPlanStale();
+    return p[f];
+  }
+  // Escreve o novo valor nas outras linhas selecionadas SEM refazer a tabela: ao
+  // recriá-la, o toque que tirou o foco do campo caía num botão que não existia mais.
+  function showBulkValue(f) {
+    const rows = $('#panels-body').children;
+    state.panels.forEach((q, i) => {
+      const inp = selected.has(q) && rows[i] && rows[i].querySelector(`[data-f="${f}"]`);
+      if (inp) inp.value = typeof q[f] === 'number' ? (q[f] > 0 ? fmtNum(q[f]) : '') : q[f];
+    });
   }
   function renderPanels() {
     ensureTrailingBlank(state.panels, isBlankPanel, blankPanel);
@@ -832,12 +940,13 @@
   }
 
   // ---------- Stock ----------
-  function makeStockRow(s) {
+  function makeStockRow(s, inUnplaced) {
     const tr = el('tr');
-    const tdAdd = el('td', 'cell-act'); tdAdd.appendChild(iconBtn('add', 'add', 'Inserir acima', () => insertAbove('stock', s))); tr.appendChild(tdAdd);
-    const tdW = el('td', 'cell-num'); tdW.appendChild(numInput(s.width, 'Larg.', 'decimal', v => onStockField(s, 'width', v))); tr.appendChild(tdW);
-    const tdL = el('td', 'cell-num'); tdL.appendChild(numInput(s.length, 'Compr.', 'decimal', v => onStockField(s, 'length', v))); tr.appendChild(tdL);
-    const tdQ = el('td', 'cell-qty'); tdQ.appendChild(numInput(s.qty, '1', 'numeric', v => onStockField(s, 'qty', v))); tr.appendChild(tdQ);
+    const tdAdd = el('td', 'cell-act'); tr.appendChild(tdAdd);
+    if (!inUnplaced) tdAdd.appendChild(iconBtn('add', 'add', 'Inserir acima', () => insertAbove('stock', s)));
+    const tdW = el('td', 'cell-num'); tdW.appendChild(numInput('width', s.width, 'Larg.', 'decimal', v => onStockField(s, 'width', v))); tr.appendChild(tdW);
+    const tdL = el('td', 'cell-num'); tdL.appendChild(numInput('length', s.length, 'Compr.', 'decimal', v => onStockField(s, 'length', v))); tr.appendChild(tdL);
+    const tdQ = el('td', 'cell-qty'); tdQ.appendChild(numInput('qty', s.qty, '1', 'numeric', v => onStockField(s, 'qty', v))); tr.appendChild(tdQ);
     const tdM = el('td', 'cell-mat'); tdM.appendChild(materialControl(s, v => onStockField(s, 'material', v))); tr.appendChild(tdM);
     // nome da chapa (texto livre) — diferencia chapas parecidas
     const tdNm = el('td', 'cell-name');
@@ -866,15 +975,31 @@
     return tr;
   }
   function onStockField(s, f, value) {
-    if (f === 'material') s[f] = String(value).trim();
-    else if (f === 'qty') s[f] = clampQty(value);
-    else if (f === 'name') s[f] = String(value).trim();
-    else if (f === 'fitaEstimate') s[f] = !!value;
-    else s[f] = parseNum(value);
-    if (f === 'material') { save(); renderStock(); renderPanels(); }
-    else { save(); afterRowEdit('stock'); }
-    if (f !== 'name' && f !== 'fitaEstimate' && validPanels().length) markPlanStale();
-    if (f === 'fitaEstimate' && $('#view-budget').classList.contains('active')) renderBudget();
+    const before = { key: stockKey(s), name: s.name || 'Chapa' };
+    if (f === 'qty') s[f] = parseQtyField(value);
+    else if (f === 'width' || f === 'length') s[f] = Math.max(0, parseNum(value));
+    else s[f] = String(value).trim(); // material, nome
+    if (f === 'name') renamePlanSheets(before.key, before.name, s.name || 'Chapa');
+    save();
+    if (f === 'material') { renderStock(); renderPanels(); refreshUnplaced(); }
+    else afterRowEdit('stock');
+    if (f !== 'name' && validPanels().length) markPlanStale();
+    return s[f];
+  }
+  // Identidade de um tamanho de chapa: material (grupo) + medidas + veio. É como o
+  // otimizador junta linhas de estoque iguais; o nome é só rótulo.
+  const sizeKey = (group, w, h, grain) => [group, w, h, grain || ''].join(':');
+  const stockKey = s => sizeKey(materialGroupKey(s.material), s.width, s.length, s.grain);
+  const sheetKey = sh => sizeKey(sh.materialKey || '', sh.W, sh.H, sh.stockGrain);
+  // Trocar o nome da chapa não muda o plano: só atualiza o rótulo e a numeração.
+  function renamePlanSheets(key, from, to) {
+    const sheets = (state.plan && state.plan.sheets) || [];
+    let hit = false;
+    sheets.forEach(sh => { if (sheetKey(sh) === key && sh.stockName === from) { sh.stockName = to; hit = true; } });
+    if (!hit) return;
+    const n = {};
+    sheets.forEach(sh => { const k = sh.material + '|' + sh.stockName; sh.index = n[k] = (n[k] || 0) + 1; });
+    planDirty = true;
   }
   function renderStock() {
     ensureTrailingBlank(state.stock, isBlankStock, blankStock);
@@ -907,7 +1032,7 @@
     arr.splice(idx, 0, mk());
     (which === 'panels' ? renderPanels : renderStock)(); save();
     const body = which === 'panels' ? $('#panels-body') : $('#stock-body');
-    const row = body.children[idx + (which === 'panels' && selectMode ? 0 : 0)];
+    const row = body.children[idx];
     if (row) { const inp = row.querySelector('input:not([type=checkbox])'); if (inp) inp.focus(); }
   }
   async function deleteRow(which, obj) {
@@ -925,6 +1050,8 @@
     selected.delete(obj);
     arr.splice(idx, 1);
     (which === 'panels' ? renderPanels : renderStock)(); save();
+    refreshUnplaced();
+    if (!isBlank) markPlanStale();
   }
 
   // ---------- Seleção rápida ----------
@@ -963,7 +1090,8 @@
     refreshOptionsUI();
     const k = $('#opt-kerf');
     if (k) k.addEventListener('change', e => {
-      state.options.kerf = parseFloat(e.target.value) || 0;
+      state.options.kerf = clampKerf(e.target.value);
+      refreshOptionsUI();
       save();
       if (validPanels().length) markPlanStale();
     });
@@ -988,6 +1116,7 @@
   function applyParsedPanels(panels) {
     panels.forEach(p => {
       p.name = capFirst((p.name || '').trim());
+      if (!p.material) return; // "Sem material": peça desligada do plano
       const raw = stripMaple(p.material); // "Maple" = formato (tábua), não material
       p.material = canonMaterialKey(normalizeMaterial(raw, p.thickness));
       if (!state.materialColors[p.material]) state.materialColors[p.material] = colorFromName(raw) || fallbackColor(p.material);
@@ -1002,6 +1131,7 @@
 
   // Importa painéis como NOVO projeto (herdando opções do projeto atual).
   function importAsNewProject(panels, fileName) {
+    flushSave();
     const base = activeProject() ? activeProject().data : emptyData();
     const proj = makeProject(projectNameFromFile(fileName),
       { options: base.options, budgetCfg: base.budgetCfg });
@@ -1019,8 +1149,14 @@
 
   // Importa painéis SUBSTITUINDO dados de peças/materiais/estoque de um projeto existente.
   // Preserva budgetCfg, options, budgetQtys, budgetDescription, budgetPhoto e nome do projeto.
-  function importIntoProject(panels, targetId) {
-    if (!db.projects.find(p => p.id === targetId)) return;
+  async function importIntoProject(panels, targetId) {
+    const target = db.projects.find(p => p.id === targetId);
+    if (!target) return;
+    const n = target.data.panels.filter(p => p.length > 0 && p.width > 0).length;
+    if (n && !await ui.confirm(`As ${n} linha(s) de peças de “${target.name}” serão trocadas pelas do arquivo. O estoque dos materiais que continuarem é mantido.`,
+      { title: 'Substituir peças', danger: true, okText: 'Substituir' })) return;
+    flushSave();
+    const wasActive = targetId === db.activeId; // aí dá para desfazer a importação
     clearPlanView();
     db.activeId = targetId; state = activeProject().data;
     selected.clear();
@@ -1034,49 +1170,26 @@
     $('#import-status').textContent = `${panels.length} peças · ${panels.reduce((a, p) => a + p.qty, 0)} un.`;
     gotoTab('panels');
     toast('Importado em: ' + activeProject().name);
-    resetHistory();
+    if (!wasActive) resetHistory();
   }
 
-  // Exibe diálogo para o usuário escolher onde importar o CSV (novo ou projeto existente).
-  function showImportDialog(panels, fileName) {
-    const ov = el('div', 'modal-overlay dialog-overlay');
-    const card = el('div', 'modal dialog');
-    const head = el('div', 'dialog-head'); head.textContent = 'Importar CSV';
-    const body = el('div', 'dialog-body');
-    const hint = el('p', 'dialog-msg'); hint.textContent = 'Escolha onde importar as peças:';
-    body.appendChild(hint);
-    const list = el('div', 'import-proj-list');
-    const addItem = (icon, title, sub, onClick) => {
-      const btn = el('button', 'import-proj-item'); btn.type = 'button';
-      btn.innerHTML = Icons.html(icon, 'import-proj-icon') +
-        `<span class="import-proj-info"><span class="import-proj-name">${esc(title)}</span>` +
-        (sub ? `<span class="import-proj-sub">${esc(sub)}</span>` : '') + '</span>';
-      btn.addEventListener('click', () => { close(); onClick(); });
-      list.appendChild(btn);
-    };
-    addItem('add', 'Novo projeto', '', () => importAsNewProject(panels, fileName));
-    db.projects.slice().sort((a, b) => b.updatedAt - a.updatedAt).forEach(p => {
-      const pieces = (p.data.panels || []).reduce((a, x) => a + (x.length > 0 && x.width > 0 ? (x.qty || 1) : 0), 0);
-      addItem('folder_open', p.name, `${pieces} peças · ${fmtDate(p.updatedAt)}`, () => importIntoProject(panels, p.id));
-    });
-    body.appendChild(list);
-    const actions = el('div', 'modal-actions');
-    const cancelBtn = el('button', 'btn'); cancelBtn.textContent = 'Cancelar';
-    cancelBtn.addEventListener('click', close);
-    actions.appendChild(cancelBtn);
-    card.appendChild(head); card.appendChild(body); card.appendChild(actions); ov.appendChild(card);
-    document.body.appendChild(ov);
-    function close() { ov.remove(); document.removeEventListener('keydown', onKey); }
-    ov.addEventListener('click', e => { if (e.target === ov) close(); });
-    function onKey(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } }
-    document.addEventListener('keydown', onKey);
-    setTimeout(() => cancelBtn.focus(), 30);
+  // Pergunta onde importar (projeto novo ou existente). onDone roda quando o
+  // usuário escolhe ou desiste.
+  function showImportDialog(panels, fileName, warnings, onDone) {
+    const entries = [['add', 'Novo projeto', '', () => importAsNewProject(panels, fileName)]];
+    db.projects.slice().sort((a, b) => b.updatedAt - a.updatedAt).forEach(p => entries.push(
+      ['folder_open', p.name, projectSummary(p), () => importIntoProject(panels, p.id)]));
+    choiceDialog('Importar CSV', 'Escolha onde importar as peças:', entries, { list: warnings, onClose: onDone });
   }
 
-  function importAsProject(text, fileName) {
-    const { panels, warnings } = CSV.parse(text);
-    if (!panels.length) { toast(warnings[0] || 'CSV sem peças válidas.'); return; }
-    showImportDialog(panels, fileName);
+  async function importAsProject(buffer, fileName, onDone) {
+    const { panels, warnings, maybeMm } = CSV.parse(CSV.decode(buffer));
+    if (!panels.length) { if (onDone) onDone(); toast(warnings[0] || 'CSV sem peças válidas.'); return; }
+    if (maybeMm && await ui.confirm('As medidas parecem estar em milímetros (a maioria passa de 300) e o arquivo não diz a unidade. Converter para centímetros?',
+      { title: 'Unidade das medidas', okText: 'Converter', cancelText: 'Manter' })) {
+      panels.forEach(p => { p.width /= 10; p.length /= 10; });
+    }
+    showImportDialog(panels, fileName, warnings, onDone);
   }
   // Exporta as peças atuais (com edições de medida/veio/material/fita) num CSV
   // re-importável. No celular abre o compartilhamento; no resto, baixa o arquivo.
@@ -1097,14 +1210,14 @@
       { key: 'bottom', label: 'Bottom band' },
       { key: 'right', label: 'Right band' },
     ];
+    const band = (p, side) => { const b = bandSpecOf(p, side); return b ? `${b.w} ${b.color}` : ''; }; // ex.: "45 #8a5a2b"
     const rows = ps.map(p => {
-      const b = p.bands || {};
       return {
         width: numOut(p.width), length: numOut(p.length), qty: p.qty || 1,
         thickness: matThickness(p.material) || (p.thickness || ''),
-        material: matNatives(p.material)[0] || p.material || '',
+        material: matNatives(p.material)[0] || p.material || CSV.NO_MATERIAL,
         name: p.name || '', grain: p.grain || '',
-        top: b.top ? '1' : '', left: b.left ? '1' : '', bottom: b.bottom ? '1' : '', right: b.right ? '1' : '',
+        top: band(p, 'top'), left: band(p, 'left'), bottom: band(p, 'bottom'), right: band(p, 'right'),
       };
     });
     const text = '﻿' + CSV.stringify(rows, headers); // BOM p/ acentos no Excel
@@ -1175,7 +1288,7 @@
   function buildReportMd() {
     const proj = activeProject();
     const ps = validPanels();
-    const st = state.stock.filter(s => s.width > 0 && s.length > 0);
+    const st = validStock();
     const mats = materialsOrdered();
     const plan = (state.plan && state.plan.sheets && state.plan.sheets.length) ? state.plan : null;
     const out = [];
@@ -1195,7 +1308,7 @@
     add(`- Peças: **${ps.length} linha(s)** / **${ps.reduce((a, p) => a + (p.qty || 1), 0)} unidade(s)**`);
     const semMat = ps.filter(p => !p.material);
     if (semMat.length) add(`- Peças sem material (fora do plano): **${semMat.length} linha(s)**`);
-    add(`- Plano: **${plan ? (planStale ? 'calculado, DESATUALIZADO (as peças mudaram depois)' : 'calculado') : 'não calculado'}**`);
+    add(`- Plano: **${plan ? (isPlanStale() ? 'calculado, DESATUALIZADO (as peças mudaram depois)' : 'calculado') : 'não calculado'}**`);
     add('- Regras fixas do otimizador: considerar material e veio, rotação permitida, pesos padrão');
     add('');
 
@@ -1306,12 +1419,7 @@
       // --- Orçamento (a partir do plano) ---
       add('## Orçamento (resumo)');
       add('');
-      const metrics = getBudgetMetrics();
-      const items = db.budgetGlobal.items, qtys = state.budgetQtys;
-      if (metrics.bandManualMode) items.forEach(it => {
-        if (it.type === 'auto' && it.src && String(it.src).indexOf('band') === 0) metrics[it.src] = qtys[it.key] || 0;
-      });
-      const t = Budget.totals(items, qtys, metrics, state.budgetCfg);
+      const { metrics, t } = budgetBreakdown();
       // metragem "fria" entre parênteses só quando difere da final (com margem)
       const raw = (v, fin) => (v == null || !v || v === fin) ? '' : ` (${numFmt(v)} sem margem)`;
       add(mdTable(['Métrica do plano', 'Valor'], [
@@ -1344,30 +1452,33 @@
         key: m, label: matLabel(m), natives: matNatives(m), color: matColor(m),
         thickness: matThickness(m), group: materialGroupKey(m),
       })),
-      stock: state.stock.filter(s => s.width > 0 && s.length > 0),
+      stock: validStock(),
       panels: validPanels(),
       budgetCfg: state.budgetCfg, budgetQtys: state.budgetQtys, budgetItems: db.budgetGlobal.items,
       budgetModules: state.budgetModules, budgetDescription: state.budgetDescription,
-      planStale: planStale,
+      planStale: isPlanStale(),
       plan: state.plan || null,
     }, null, 2);
   }
 
   // Popup temático de escolha (mesmo padrão do "Importar CSV").
   // entries: [[ícone, título, subtítulo, ação], …]
-  function choiceDialog(title, msg, entries) {
+  // opts.list: avisos abaixo da mensagem; opts.onClose: roda ao fechar.
+  function choiceDialog(title, msg, entries, opts) {
+    opts = opts || {};
     const ov = el('div', 'modal-overlay dialog-overlay');
     const card = el('div', 'modal dialog');
     const head = el('div', 'dialog-head'); head.textContent = title;
     const body = el('div', 'dialog-body');
     const hint = el('p', 'dialog-msg'); hint.textContent = msg;
     body.appendChild(hint);
+    if (opts.list && opts.list.length) body.appendChild(dialogList(opts.list));
     const list = el('div', 'import-proj-list');
     entries.forEach(([icon, t, sub, onClick]) => {
       const btn = el('button', 'import-proj-item'); btn.type = 'button';
       btn.innerHTML = Icons.html(icon, 'import-proj-icon') +
         `<span class="import-proj-info"><span class="import-proj-name">${esc(t)}</span>` +
-        `<span class="import-proj-sub">${esc(sub)}</span></span>`;
+        (sub ? `<span class="import-proj-sub">${esc(sub)}</span>` : '') + '</span>';
       btn.addEventListener('click', () => { close(); onClick(); });
       list.appendChild(btn);
     });
@@ -1377,8 +1488,9 @@
     actions.appendChild(cancelBtn);
     card.appendChild(head); card.appendChild(body); card.appendChild(actions); ov.appendChild(card);
     document.body.appendChild(ov);
-    function close() { ov.remove(); document.removeEventListener('keydown', onKey); }
+    function close() { ov.remove(); document.removeEventListener('keydown', onKey); if (opts.onClose) opts.onClose(); }
     cancelBtn.addEventListener('click', close);
+    setTimeout(() => cancelBtn.focus(), 30);
     ov.addEventListener('click', e => { if (e.target === ov) close(); });
     function onKey(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } }
     document.addEventListener('keydown', onKey);
@@ -1415,15 +1527,13 @@
   function budgetBreakdown() {
     const metrics = getBudgetMetrics();
     const items = db.budgetGlobal.items, qtys = state.budgetQtys || {};
-    // fita sem fita alocada nas peças → quantidade digitada à mão (igual à tela)
-    if (metrics.bandManualMode) items.forEach(it => {
-      if (it.type === 'auto' && it.src && String(it.src).indexOf('band') === 0) metrics[it.src] = qtys[it.key] || 0;
-    });
+    // sem fita nas peças → vale a quantidade de fita digitada à mão
+    const editable = it => it.type !== 'auto' || (metrics.bandManualMode && isBandItem(it));
+    items.forEach(it => { if (it.type === 'auto' && editable(it)) metrics[it.src] = qtys[it.key] || 0; });
     const lines = items.map(it => {
-      const auto = it.type === 'auto' || it.type === 'auto-value';
-      const qty = auto ? (metrics[it.src] != null ? metrics[it.src] : 0) : (qtys[it.key] || 0);
-      return { key: it.key, label: it.label, type: it.type, unitPrice: it.type === 'value' ? null : it.price,
-        qty: qty, subtotal: Budget.subtotalItem(it, qty) };
+      const qty = it.type === 'auto' ? (metrics[it.src] || 0) : (qtys[it.key] || 0);
+      return { key: it.key, label: it.label, type: it.type, src: it.src, editable: editable(it),
+        unitPrice: it.type === 'value' ? null : it.price, qty, subtotal: Budget.subtotalItem(it, qty) };
     });
     return { metrics, lines, t: Budget.totals(items, qtys, metrics, state.budgetCfg) };
   }
@@ -1464,7 +1574,7 @@
         }).filter(m => m.pieces || m.sheets),
         plan: {
           calculated: hasPlan,
-          stale: p.id === db.activeId ? !!planStale : null,
+          stale: isPlanStale(),
           sheets: hasPlan ? state.plan.sheets.length : 0,
           sheetsWhite: metrics.sheetsWhite || 0, sheetsColor: metrics.sheetsColor || 0,
           cuts: metrics.cuts || 0, unplaced: hasPlan ? (state.plan.unplaced || []).length : 0,
@@ -1475,7 +1585,7 @@
         },
         budget: {
           cfg: Object.assign({}, state.budgetCfg),
-          lines: lines.map(l => Object.assign({}, l, { qty: r2(l.qty), subtotal: r2(l.subtotal) })),
+          lines: lines.map(l => ({ key: l.key, label: l.label, type: l.type, unitPrice: l.unitPrice, qty: r2(l.qty), subtotal: r2(l.subtotal) })),
           materials: r2(t.entrada), labor: r2(t.labor), complexity: r2(t.complexTotal),
           total: r2(t.pix), credit6x: r2(t.credit6x), credit12x: r2(t.credit12x),
           pixClient: r2(t.pixClient), productionDays: r2(t.days),
@@ -1661,9 +1771,7 @@
   function initImport() {
     $('#csv-input').addEventListener('change', e => {
       const file = e.target.files[0]; if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => importAsProject(reader.result, file.name);
-      reader.readAsText(file);
+      file.arrayBuffer().then(buf => importAsProject(buf, file.name), () => toast('Não consegui ler o arquivo.'));
       e.target.value = '';
     });
     $('#export-csv').addEventListener('click', exportCSV);
@@ -1682,6 +1790,10 @@
   function gotoTab(tab) {
     $$('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
     $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + tab));
+    // As linhas do bloco "não couberam" editam as mesmas peças e chapas da aba
+    // Peças: ao trocar de aba, a que aparece é refeita com os valores atuais.
+    if (tab === 'panels') { renderPanels(); renderStock(); }
+    if (tab === 'plan') { if (planDirty && state.plan) showResult(state.plan); else refreshUnplaced(); }
     if (tab === 'budget') renderBudget();
   }
   function updateProjectName() { const p = activeProject(); $('#project-name').textContent = p ? p.name : 'Projeto'; }
@@ -1690,27 +1802,19 @@
   // criar, importar ou excluir projeto: nada do plano anterior pode sobrar na tela.
   function clearPlanView() {
     stopLiveSearch();
-    const sheetsEl = $('#plan-sheets');
-    if (sheetsEl) { sheetsEl.innerHTML = ''; sheetsEl.dataset.lbl = ''; }
-    const breakdownEl = $('#plan-breakdown'); if (breakdownEl) breakdownEl.innerHTML = '';
-    const metricsEl = $('#plan-metrics'); if (metricsEl) metricsEl.innerHTML = '';
-    const unplacedEl = $('#plan-unplaced'); if (unplacedEl) { unplacedEl.innerHTML = ''; unplacedEl.hidden = true; }
-    planStale = false; updateStaleNotice();
-  }
-  function renderPlanEmpty() {
-    stopLiveSearch();
-    state.plan = null;
-    const metricsEl   = $('#plan-metrics');
-    const breakdownEl = $('#plan-breakdown');
-    const sheetsEl    = $('#plan-sheets');
-    const emptyEl     = $('#plan-empty');
-    const unplacedEl  = $('#plan-unplaced');
-    if (metricsEl)   metricsEl.innerHTML   = '';
+    const breakdownEl = $('#plan-breakdown'), sheetsEl = $('#plan-sheets'), unplacedEl = $('#plan-unplaced');
     if (breakdownEl) breakdownEl.innerHTML = '';
-    if (sheetsEl)    sheetsEl.innerHTML    = '';
-    if (unplacedEl)  { unplacedEl.innerHTML = ''; unplacedEl.hidden = true; }
-    if (emptyEl)     emptyEl.style.display = 'block';
-    planStale = false; updateStaleNotice();
+    if (sheetsEl) { sheetsEl.innerHTML = ''; sheetsEl.dataset.lbl = ''; }
+    if (unplacedEl) { unplacedEl.innerHTML = ''; unplacedEl.hidden = true; }
+    unplacedRows = null; planDirty = false;
+    updateStaleNotice();
+  }
+  // Descarta o plano do projeto e mostra a tela vazia.
+  function renderPlanEmpty() {
+    const emptyEl = $('#plan-empty'); // antes de mexer no HTML vizinho (Android)
+    state.plan = null;
+    clearPlanView();
+    if (emptyEl) emptyEl.style.display = 'block';
   }
   function renderActive() {
     refreshOptionsUI(); updateProjectName();
@@ -1721,7 +1825,8 @@
     if ($('#view-budget').classList.contains('active')) renderBudget();
   }
   function setActive(id) {
-    if (!db.projects.find(p => p.id === id)) return;
+    if (id === db.activeId || !db.projects.find(p => p.id === id)) return;
+    flushSave();
     clearPlanView();
     db.activeId = id; state = activeProject().data; saveDb(); selected.clear();
     renderActive();
@@ -1731,13 +1836,16 @@
     try { return new Date(ts).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }); }
     catch (e) { return ''; }
   }
+  function projectSummary(p) {
+    const pieces = p.data.panels.reduce((a, x) => a + (x.length > 0 && x.width > 0 ? (x.qty || 1) : 0), 0);
+    return `${pieces} peças · ${fmtDate(p.updatedAt)}`;
+  }
   function renderProjectsList() {
     const box = $('#proj-list'); box.innerHTML = '';
     db.projects.slice().sort((a, b) => b.updatedAt - a.updatedAt).forEach(p => {
-      const pieces = (p.data.panels || []).reduce((a, x) => a + (x.length > 0 && x.width > 0 ? (x.qty || 1) : 0), 0);
       const item = el('div', 'proj-item' + (p.id === db.activeId ? ' active' : ''));
       const info = el('div', 'proj-info');
-      info.innerHTML = `<div class="proj-title">${esc(p.name)}</div><div class="proj-sub">${pieces} peças · ${fmtDate(p.updatedAt)}</div>`;
+      info.innerHTML = `<div class="proj-title">${esc(p.name)}</div><div class="proj-sub">${esc(projectSummary(p))}</div>`;
       info.addEventListener('click', () => { setActive(p.id); closeProjects(); gotoTab('panels'); });
       const ren = iconBtn('', 'edit', 'Renomear', () => renameProject(p));
       const del = iconBtn('del', 'delete', 'Excluir', () => deleteProject(p));
@@ -1747,22 +1855,28 @@
   }
   async function renameProject(p) {
     const name = await ui.prompt('Renomear projeto', 'Novo nome:', p.name, { okText: 'Salvar' });
-    if (name && name.trim()) { p.name = name.trim(); save(); updateProjectName(); renderProjectsList(); }
+    if (name && name.trim()) { p.name = name.trim(); p.updatedAt = Date.now(); saveDb(); updateProjectName(); renderProjectsList(); }
   }
   async function deleteProject(p) {
     const ok = await ui.confirm(`Excluir o projeto “${p.name}”? Esta ação não pode ser desfeita.`,
       { title: 'Excluir projeto', danger: true, okText: 'Excluir' });
     if (!ok) return;
-    const i = db.projects.findIndex(x => x.id === p.id);
-    if (i >= 0) db.projects.splice(i, 1);
+    flushSave();
+    const wasActive = p.id === db.activeId;
+    db.projects = db.projects.filter(x => x.id !== p.id);
+    db.deleted = (db.deleted || []).concat(p.id).slice(-DELETED_MAX);
     idbDelPhoto(p.id); // remove a foto de referência do IndexedDB
-    if (p.id === db.activeId) clearPlanView();
-    if (!db.projects.length) { const np = makeProject('Projeto 1', null); db.projects.push(np); db.activeId = np.id; }
-    if (p.id === db.activeId) db.activeId = db.projects[0].id;
-    state = activeProject().data; saveDb();
-    renderActive(); renderProjectsList(); resetHistory();
+    if (wasActive) { // excluir OUTRO projeto não mexe no plano nem no desfazer do atual
+      clearPlanView();
+      if (!db.projects.length) db.projects.push(makeProject('Projeto 1', null));
+      db.activeId = db.projects[0].id; state = activeProject().data;
+    }
+    saveDb();
+    if (wasActive) { selected.clear(); renderActive(); resetHistory(); }
+    renderProjectsList();
   }
   function newProject() {
+    flushSave();
     const base = activeProject() ? activeProject().data : emptyData();
     const proj = makeProject(projectNameFromFile('Projeto'),
       { options: base.options, budgetCfg: base.budgetCfg });
@@ -1853,7 +1967,7 @@
     $('#bm-ok').addEventListener('click', () => {
       if (!editing) return;
       const snap = editing.bands;
-      const apply = q => { const nb = {}; BAND_SIDES.forEach(s => { nb[s] = snap[s] ? { w: snap[s].w, color: snap[s].color } : false; }); q.bands = nb; delete q.bandColor; delete q.bandWidth; };
+      const apply = q => { const nb = {}; BAND_SIDES.forEach(s => { nb[s] = snap[s] ? { w: snap[s].w, color: snap[s].color } : false; }); q.bands = nb; };
       apply(editing.p);
       if (selectMode && selected.has(editing.p) && selected.size > 1) {
         selected.forEach(q => { if (q !== editing.p) apply(q); });
@@ -1881,14 +1995,25 @@
     const raw = validPanels().filter(p => p.material); // "sem material" (vazio) fica fora do plano
     if (!raw.length) return null;
     const groupLabel = {};
-    raw.forEach(p => { const k = materialGroupKey(p.material); if (!(k in groupLabel)) groupLabel[k] = matLabel(p.material); });
+    raw.forEach(p => {
+      const k = materialGroupKey(p.material); if (k in groupLabel) return;
+      // dois materiais com o mesmo nome e cores diferentes são grupos diferentes:
+      // com o mesmo rótulo, um apagaria o outro no resumo
+      const base = matLabel(p.material), taken = Object.values(groupLabel);
+      let label = base, i = 2;
+      while (taken.includes(label)) label = `${base} (${i++})`;
+      groupLabel[k] = label;
+    });
     const gpanels = raw.map(p => {
       const bands = {}; // fitas concretas por lado ({w,color}) p/ o orçamento
-      BAND_SIDES.forEach(s => { const sp = bandSpecOf(p, s); if (sp) bands[s] = { w: sp.w, color: sp.color }; });
+      BAND_SIDES.forEach(s => { const sp = bandSpecOf(p, s); if (!sp) return;
+        // len = lado da PEÇA que leva a fita; na chapa ela pode sair girada
+        bands[s] = { w: sp.w, color: sp.color, len: s === 'top' || s === 'bottom' ? p.width : p.length };
+      });
       return Object.assign({}, p, { material: materialGroupKey(p.material), bands });
     });
     // Passa TODAS as linhas de estoque (o otimizador agrupa por material e usa
-    // múltiplos tamanhos de chapa do mesmo material, em cascata — maior primeiro).
+    // múltiplos tamanhos de chapa do mesmo material, em cascata — menor primeiro).
     const gstock = validStock().map(s => Object.assign({}, s, { material: materialGroupKey(s.material) }));
     const opts = {
       kerf: state.options.kerf,
@@ -1920,56 +2045,60 @@
     return result;
   }
 
-  // O cálculo NÃO é automático: a busca só INICIA pelo botão "Calcular plano"
-  // (uma vez iniciada, roda continuamente melhorando o resultado). Edições não
-  // recalculam — apenas marcam o plano como desatualizado e exibem um aviso na
-  // aba Cortes (banner + ponto na aba), para o usuário recalcular quando quiser.
-  let planStale = false;
+  // Assinatura de tudo que entra no plano. Fica gravada nele (plan.inputSig): o
+  // plano está desatualizado quando ela difere da atual — vale depois de recarregar,
+  // trocar de projeto ou desfazer, sem depender de alguém ter marcado a mudança.
+  function planSignature() {
+    const inp = buildPlanInputs();
+    if (!inp) return '';
+    const txt = JSON.stringify([
+      inp.gpanels.map(p => [p.width, p.length, p.qty, p.grain || '', p.material, p.name || '', p.bands]),
+      inp.gstock.map(s => [s.width, s.length, s.qty, s.grain || '', s.material]),
+      inp.groupLabel, inp.opts.kerf, inp.opts.priority,
+    ]);
+    return txt.length + '.' + hashStr(txt);
+  }
+  const hasPlan = () => !!(state.plan && state.plan.sheets && state.plan.sheets.length);
+  const isPlanStale = () => hasPlan() && state.plan.inputSig != null && state.plan.inputSig !== planSignature();
+
+  // O cálculo NÃO é automático: só o botão "Calcular plano" inicia. Uma edição
+  // interrompe a busca em andamento (os dados dela ficaram velhos) e mostra o aviso
+  // de plano desatualizado na aba Cortes, para recalcular quando quiser.
   function markPlanStale() {
-    if (liveWorker) stopLiveSearch(); // busca rodava com dados velhos → para (sem reiniciar)
-    planStale = true;
+    if (liveWorker) { stopLiveSearch(); toast('Cálculo interrompido: as peças ou opções mudaram.'); }
     updateStaleNotice();
   }
-  // Mostra/oculta o aviso de "alterações pendentes". Só aparece quando há um
-  // plano já calculado, ele ficou desatualizado e não há busca em andamento.
   function updateStaleNotice() {
-    const hasPlan = !!(state.plan && state.plan.sheets && state.plan.sheets.length);
-    const show = planStale && hasPlan && !liveWorker;
+    const show = !liveWorker && isPlanStale();
     const banner = $('#plan-stale'); if (banner) banner.hidden = !show;
     const dot = $('#plan-tab-dot'); if (dot) dot.hidden = !show;
   }
   // Mostra o plano já salvo (sem recalcular) ou o aviso vazio.
   function showSavedPlan() {
+    if (!hasPlan()) { renderPlanEmpty(); return; }
     clearPlanView();
-    if (state.plan && state.plan.sheets && state.plan.sheets.length) {
-      try { showResult(state.plan); planStale = false; }
-      catch (e) { renderPlanEmpty(); } // plano salvo incompatível → tela limpa
-    }
-    else renderPlanEmpty();
+    // plano salvo antes da v138: sem assinatura, vale como atual (como era)
+    if (state.plan.inputSig == null) state.plan.inputSig = planSignature();
+    try { showResult(state.plan); }
+    catch (e) { renderPlanEmpty(); } // plano salvo incompatível → tela limpa
     updateStaleNotice();
   }
 
   // Atualiza métricas, tabela e desenho a partir de um resultado já rotulado.
   function showResult(result) {
-    // Sempre recomputa sobras ótimas — planos carregados do localStorage têm
-    // free arrays fragmentados do runtime; refineOffcuts garante a decomposição
-    // correta independentemente de onde showResult é chamado.
-    // Pula refineOffcuts se o worker já computou (result.__refined); senão roda
-    // aqui para planos carregados do localStorage ou restaurados por undo/redo.
+    // Sobras em retângulos inteiros: o worker já entrega assim (__refined); planos
+    // salvos por versões antigas ainda precisam.
     if (result.sheets && !result.__refined) Optimizer.refineOffcuts(result.sheets);
 
     // Cache refs before any innerHTML mutation — Android Chrome can orphan
     // sibling elements when innerHTML is set on a node in the same subtree.
     const emptyEl     = $('#plan-empty');
-    const metricsEl   = $('#plan-metrics');
     const breakdownEl = $('#plan-breakdown');
     const sheetsEl    = $('#plan-sheets');
-    if (!metricsEl || !breakdownEl || !sheetsEl) return;
-
-    const pieces = result.sheets.reduce((a, s) => a + s.placements.length, 0);
+    if (!breakdownEl || !sheetsEl) return;
+    planDirty = false;
 
     if (emptyEl) emptyEl.style.display = 'none';
-    metricsEl.innerHTML = '';
 
     // Tabela ÚNICA: resumo por material (geral, destacado) no topo + detalhe por chapa.
     const typeCount = {};
@@ -1989,7 +2118,7 @@
     result.sheets.forEach((s, idx) => {
       const u = s.placements.reduce((a, p) => a + (p.realW || p.w) * (p.realH || p.h), 0);
       const ef = s.W * s.H ? (u / (s.W * s.H) * 100) : 0;
-      const nm = (s.stockName || 'Chapa') + (typeCount[s.material + '|' + (s.stockName || '')] > 1 ? ' ' + s.index : '');
+      const nm = planSheetName(s, typeCount);
       rows += `<tr data-sheet="${idx}"><td>${esc(nm)}</td><td>${esc(s.material)}</td><td>${s.placements.length}</td><td>${ef.toFixed(1)}%</td></tr>`;
     });
     breakdownEl.innerHTML =
@@ -2008,31 +2137,36 @@
     renderUnplaced(result);
     Render.renderSheets(sheetsEl, result, { showLabels: true, kerf: state.options.kerf });
   }
-  function metric(k, v) { return `<div class="metric"><div class="v">${v}</div><div class="k">${k}</div></div>`; }
 
   // Lista, no TOPO do plano, as peças que não couberam — em tabela EDITÁVEL
   // (reusa makePanelRow, então editar reflete direto na lista de peças original).
+  // unplacedRows liga cada unidade que faltou à sua peça na hora em que o plano é
+  // exibido: depois de editada, ela não seria mais achada pelas medidas.
+  let unplacedRows = null;
+  let planDirty = false; // rótulos do plano mudaram → redesenhar ao abrir a aba
   function renderUnplaced(result) {
-    const box = $('#plan-unplaced'); if (!box) return;
-    box.innerHTML = '';
     const items = (result && result.unplaced) || [];
-    if (!items.length) { box.hidden = true; return; }
-    // mapeia cada unidade não-posicionada de volta à peça original (por valor)
-    const order = [], count = new Map();
+    const count = new Map();
     items.forEach(it => {
       const p = state.panels.find(q => q.width === it.w && q.length === it.h
         && (q.name || '') === (it.name || '') && materialGroupKey(q.material) === it.material);
-      if (!p) return;
-      if (!count.has(p)) { count.set(p, 0); order.push(p); }
-      count.set(p, count.get(p) + 1);
+      if (p) count.set(p, (count.get(p) || 0) + 1);
     });
+    unplacedRows = { total: items.length, count };
+    refreshUnplaced();
+  }
+  function refreshUnplaced() {
+    const box = $('#plan-unplaced'); if (!box) return;
+    box.innerHTML = '';
+    if (!unplacedRows || !unplacedRows.total) { box.hidden = true; return; }
+    const { total, count } = unplacedRows;
+    const order = Array.from(count.keys()).filter(p => state.panels.includes(p)); // excluída → some
     box.hidden = false;
-    const total = items.length;
     const head = el('div', 'unplaced-head');
     head.innerHTML = Icons.html('warning') + `<b>${total} peça(s) não couberam</b>`;
     box.appendChild(head);
     // Estoque PRIMEIRO (mudar o estoque também pode resolver)
-    const stock = state.stock.filter(s => s.width > 0 && s.length > 0);
+    const stock = validStock();
     if (stock.length) {
       const lbl = el('div', 'unplaced-sub'); lbl.textContent = 'Estoque';
       box.appendChild(lbl);
@@ -2042,7 +2176,7 @@
         `<th class="cell-qty">Qtd</th><th class="cell-mat">Mat</th><th class="cell-name">Nome</th>` +
         `<th class="cell-veio">Veio</th><th class="cell-fita">Fita</th><th class="cell-act"></th></tr></thead>`;
       const sb = el('tbody');
-      stock.forEach(s => sb.appendChild(makeStockRow(s)));
+      stock.forEach(s => sb.appendChild(makeStockRow(s, true)));
       st.appendChild(sb);
       const sw = el('div', 'table-wrap'); sw.appendChild(st);
       box.appendChild(sw);
@@ -2058,7 +2192,7 @@
         `<th class="cell-veio">Veio</th><th class="cell-fita">Fita</th><th class="cell-act">Faltou</th></tr></thead>`;
       const tbody = el('tbody');
       order.forEach(p => {
-        const tr = makePanelRow(p);
+        const tr = makePanelRow(p, true);
         const last = tr.lastChild; if (last) { last.textContent = count.get(p) + '×'; last.className = 'cell-act unplaced-count'; }
         tbody.appendChild(tr);
       });
@@ -2186,6 +2320,7 @@
     if (!inp) { toast('Importe um CSV ou adicione peças.'); return; }
     _displayPct = 0; _targetPct = 0;
     const runData = state; // projeto que pediu o cálculo
+    const sig = planSignature();
     liveWorker = new Worker('./js/optimizer-worker.js');
     liveWorker.onmessage = function (e) {
       const msg = e.data;
@@ -2204,7 +2339,8 @@
         // Trocou de projeto no meio do cálculo → não pinta o plano de outro projeto.
         if (state !== runData) { hideProgressModal(); return; }
         state.plan = relabelResult(msg.result, inp.groupLabel);
-        planStale = false;
+        state.plan.inputSig = sig;
+        const proj = activeProject(); if (proj) proj.updatedAt = Date.now();
         saveDb(); // o plano não faz parte do histórico de desfazer
         showResult(state.plan);
         updateStaleNotice();
@@ -2255,7 +2391,7 @@
       toast('Calcule o plano antes de exportar.');
       return;
     }
-    if (planStale) toast('Atenção: o plano está desatualizado.');
+    if (isPlanStale()) toast('Atenção: o plano está desatualizado.');
     const projName = (($('#project-name') && $('#project-name').textContent) || 'Projeto').trim() || 'Projeto';
     const titleEl = $('#print-title'); if (titleEl) titleEl.textContent = projName;
     const metaEl = $('#print-meta');
@@ -2270,48 +2406,31 @@
   }
 
   // ---------- Orçamento ----------
+  const isBandItem = it => it.type === 'auto' && typeof it.src === 'string' && it.src.startsWith('band');
+  const TAPE_PER_SHEET = 25; // m de fita 22 por chapa, na estimativa bruta
   function getBudgetMetrics() {
-    const m = state.plan ? Budget.metricsFromPlan(state.plan, 'cm') : {};
-    const fitaRows = state.stock.filter(s => s.fitaEstimate && s.width > 0 && s.length > 0);
-    if (fitaRows.length && state.plan && state.plan.sheets) {
-      // Estimativa bruta: 25m de fita 22 por chapa usada das linhas de estoque marcadas.
-      const TAPE_PER_SHEET = 25;
-      // estimateKeys: materialGroupKey + ':' + nome (com fallback 'Chapa' igual ao relabelResult)
-      const estimateKeys = new Set(fitaRows.map(s => materialGroupKey(s.material) + ':' + (s.name || 'Chapa')));
-      let est22White = 0, est22Color = 0;
-      state.plan.sheets.forEach(sheet => {
-        // sheet.materialKey = materialGroupKey gravado pelo relabelResult (antes de relabelar s.material)
-        const key = (sheet.materialKey || '') + ':' + (sheet.stockName || 'Chapa');
-        if (!estimateKeys.has(key)) return;
-        const isW = sheet.materialWhite !== undefined ? sheet.materialWhite
-          : (String(sheet.materialKey || '').split('|')[0] === '#ffffff');
-        if (isW) est22White += TAPE_PER_SHEET;
-        else     est22Color += TAPE_PER_SHEET;
+    if (!hasPlan()) return { bandManualMode: !hasTapedPiece() };
+    const m = Budget.metricsFromPlan(state.plan);
+    // Chapas do estoque marcadas com "estimativa": 25 m de fita 22 cada, no lugar
+    // da fita das peças delas. As outras chapas continuam com a fita das peças.
+    const marked = new Set(validStock().filter(s => s.fitaEstimate).map(stockKey));
+    const est = state.plan.sheets.filter(sh => marked.has(sheetKey(sh)));
+    if (est.length) {
+      const rest = Budget.metricsFromPlan({ sheets: state.plan.sheets.filter(sh => !est.includes(sh)) });
+      Object.keys(rest).forEach(k => { if (k.indexOf('band') === 0) m[k] = rest[k]; });
+      est.forEach(sh => {
+        const k = sh.materialKey.split('|')[0] === '#ffffff' ? 'band22White' : 'band22Color';
+        m[k] += TAPE_PER_SHEET; m[k + 'Raw'] += TAPE_PER_SHEET;
       });
-      m.band22White = est22White;
-      m.band22Color = est22Color;
-      m.band45White = 0;
-      m.band45Color = 0;
-      // sem raw neste modo (não exibe parênteses)
-      m.band22WhiteRaw = undefined;
-      m.band22ColorRaw = undefined;
-      m.band45WhiteRaw = undefined;
-      m.band45ColorRaw = undefined;
-      m.bandManualMode = false;
-    } else {
-      const hasBands = validPanels().some(p => {
-        const b = p.bands || {};
-        return ['top', 'left', 'bottom', 'right'].some(side => !!b[side]);
-      });
-      m.bandManualMode = !hasBands;
     }
+    // Sem fita nenhuma → as quantidades são digitadas à mão na tabela.
+    m.bandManualMode = !est.length && !hasTapedPiece();
     return m;
   }
+  const hasTapedPiece = () => validPanels().some(p => BAND_SIDES.some(side => !!(p.bands || {})[side]));
 
   function renderBudget() {
-    const metrics = getBudgetMetrics();
-    const items   = db.budgetGlobal.items;
-    const qtys    = state.budgetQtys;
+    const { metrics, lines } = budgetBreakdown();
 
     // Foto e descrição
     renderBudgetPhoto();
@@ -2322,70 +2441,38 @@
     // Tabela de itens
     const body = $('#budget-body'); if (!body) return;
     body.innerHTML = '';
-    // isBandItem: itens de fita que, em modo manual (sem fita alocada e sem estimativa),
-    // viram inputs editáveis mesmo sendo do tipo 'auto'.
-    const isBandSrc = src => typeof src === 'string' && src.startsWith('band');
-    items.forEach(it => {
-      const typeAuto = it.type === 'auto' || it.type === 'auto-value';
-      const manualBand = typeAuto && isBandSrc(it.src) && metrics.bandManualMode;
-      const auto = typeAuto && !manualBand;
-      const qty  = auto ? (metrics[it.src] != null ? metrics[it.src] : 0) : (qtys[it.key] || 0);
-      const sub  = Budget.subtotalItem(it, qty);
-      // auto-value (fixação): a quantidade exibida é o IC (totalN), não o valor em R$
-      const qtyDisplay = it.type === 'auto-value' ? (metrics.totalN || 0) : qty;
-      // Fitas: mostra a metragem FINAL e, entre parênteses, a metragem total "fria".
-      let qtyHtml = numFmt(qtyDisplay);
-      const rawV = it.src ? metrics[it.src + 'Raw'] : undefined;
-      if (auto && rawV != null) qtyHtml += ` <span class="bgt-raw">(${numFmt(rawV)})</span>`;
-      const tr = el('tr');
-      const qtyTd = auto
-        ? `<td class="bgt-qty auto">${qtyHtml}</td>`
-        : `<td class="bgt-qty"><input class="qty-inp" inputmode="decimal" value="${qty}" data-k="${it.key}"></td>`;
-      const unitTd = it.type === 'value'
+    lines.forEach(it => {
+      // Fitas: metragem FINAL e, entre parênteses, a metragem total "fria".
+      const rawV = metrics[it.src + 'Raw'];
+      const raw = !it.editable && rawV != null ? ` <span class="bgt-raw">(${numFmt(rawV)})</span>` : '';
+      const qtyTd = it.editable
+        ? `<td class="bgt-qty"><input class="qty-inp" inputmode="decimal" value="${numIn(it.qty)}" data-k="${it.key}"></td>`
+        : `<td class="bgt-qty auto">${numFmt(it.qty)}${raw}</td>`;
+      const unitTd = it.unitPrice == null
         ? `<td class="bgt-unit">—</td>`
-        : `<td class="bgt-unit">${brlSplit(it.price)}</td>`;
-      tr.innerHTML = `<td class="bgt-name">${esc(it.label)}</td>${qtyTd}${unitTd}<td class="bgt-sub">${brlSplit(sub)}</td>`;
+        : `<td class="bgt-unit">${brlSplit(it.unitPrice)}</td>`;
+      const tr = el('tr');
+      tr.innerHTML = `<td class="bgt-name">${esc(it.label)}</td>${qtyTd}${unitTd}<td class="bgt-sub">${brlSplit(it.subtotal)}</td>`;
+      const inp = tr.querySelector('[data-k]');
+      if (inp) {
+        const money = it.type === 'value'; // o campo é um valor em R$
+        inp.addEventListener('input', () => {
+          state.budgetQtys[it.key] = Math.max(0, parseNum(inp.value, { money }));
+          updateBudgetTotals(); saveSoon('qty:' + it.key);
+        });
+        inp.addEventListener('change', () => { inp.value = numIn(state.budgetQtys[it.key]); });
+      }
       body.appendChild(tr);
     });
-    body.querySelectorAll('[data-k]').forEach(inp => inp.addEventListener('input', () => {
-      state.budgetQtys[inp.dataset.k] = parseNum(inp.value);
-      updateBudgetTotals(); save();
-    }));
 
     updateBudgetTotals();
   }
 
   function updateBudgetTotals() {
-    const metrics = getBudgetMetrics();
-    const items   = db.budgetGlobal.items;
-    const qtys    = state.budgetQtys;
-
-    // Subtotais na tabela
-    const isBandSrcU = src => typeof src === 'string' && src.startsWith('band');
+    const { lines, t } = budgetBreakdown();
     $$('#budget-body tr').forEach((tr, i) => {
-      const it  = items[i]; if (!it) return;
-      const typeAuto = it.type === 'auto' || it.type === 'auto-value';
-      const manualBand = typeAuto && isBandSrcU(it.src) && metrics.bandManualMode;
-      const auto = typeAuto && !manualBand;
-      const qty = auto
-        ? (metrics[it.src] != null ? metrics[it.src] : 0)
-        : (qtys[it.key] || 0);
-      const subEl = tr.querySelector('.bgt-sub');
-      if (subEl) subEl.innerHTML = brlSplit(Budget.subtotalItem(it, qty));
+      if (lines[i]) tr.querySelector('.bgt-sub').innerHTML = brlSplit(lines[i].subtotal);
     });
-
-    // Resumo compacto do corte — removido; IC aparece na linha de Complexidade
-    const sumEl = $('#budget-summary');
-    if (sumEl) sumEl.innerHTML = '';
-
-    // Em bandManualMode, injeta os qtys manuais nos metrics das fitas antes de totalizar,
-    // para que Budget.totals() compute entrada/mão-de-obra corretamente.
-    if (metrics.bandManualMode) {
-      items.forEach(it => {
-        if (it.type === 'auto' && it.src && it.src.startsWith('band')) metrics[it.src] = qtys[it.key] || 0;
-      });
-    }
-    const t = Budget.totals(items, qtys, metrics, state.budgetCfg);
 
     // Custos do serviço: materiais + mão de obra + complexidade + total
     const costsEl = $('#costs-table');
@@ -2409,7 +2496,7 @@
         `<tr class="cond-pix">${cell('Pix<span class="cond-sub">' + disc + '% de desconto</span>')}${cell(brl(t.pixClient))}</tr>`;
     }
 
-    renderChart();
+    renderChart(lines);
   }
 
   // ---------- Módulos (catálogo do orçamento p/ análise por m³) ----------
@@ -2509,13 +2596,12 @@
         `<label>Qtd<input data-f="qty" inputmode="numeric" value="${m.qty || 1}"></label>` +
         `<span class="mod-vol">${volFmt(moduleVolume(m))} m³</span>`;
       row2.querySelectorAll('[data-f]').forEach(inp => {
-        selectAllOnFocus(inp);
         inp.addEventListener('input', () => {
           const f = inp.dataset.f;
           if (f === 'qty') m.qty = clampQty(inp.value);
-          else m[f] = Math.max(0, parseNum(inp.value) || 0);
+          else m[f] = Math.max(0, parseNum(inp.value));
           row2.querySelector('.mod-vol').textContent = volFmt(moduleVolume(m)) + ' m³';
-          updateModulesTotal(); save();
+          updateModulesTotal(); saveSoon('mod:' + m.id + f);
         });
       });
       card.appendChild(row1); card.appendChild(row2);
@@ -2645,8 +2731,8 @@
     const items = db.budgetGlobal.items;
     items.forEach((it, i) => {
       const div = el('div');
-      div.className = 'budget-cfg-item type-' + (it.type === 'auto-value' ? 'auto' : it.type);
-      const badge = `<span class="cfg-type-badge ${it.type === 'auto-value' ? 'auto' : it.type}">${it.type === 'auto' || it.type === 'auto-value' ? 'auto' : it.type === 'value' ? 'valor' : 'manual'}</span>`;
+      div.className = 'budget-cfg-item type-' + it.type;
+      const badge = `<span class="cfg-type-badge ${it.type}">${it.type === 'auto' ? 'auto' : it.type === 'value' ? 'valor' : 'manual'}</span>`;
       div.innerHTML =
         `<div class="cfg-reorder">` +
           `<button data-mv="up" data-i="${i}" title="Subir">▲</button>` +
@@ -2670,12 +2756,12 @@
     }));
     list.querySelectorAll('[data-lbl]').forEach(inp => inp.addEventListener('input', () => {
       items[+inp.dataset.lbl].label = inp.value;
-      saveDb();
+      saveSoon('items');
       if ($('#view-budget').classList.contains('active')) renderBudget();
     }));
     list.querySelectorAll('[data-prc]').forEach(inp => inp.addEventListener('input', () => {
       items[+inp.dataset.prc].price = parseFloat(inp.value) || 0;
-      saveDb();
+      saveSoon('items');
       // renderBudget (não só updateBudgetTotals) p/ refletir o preço unitário na
       // coluna "Und." da tabela, não apenas o subtotal.
       if ($('#view-budget').classList.contains('active')) renderBudget();
@@ -2756,7 +2842,7 @@
     // Descrição
     $('#mod-add').addEventListener('click', addModule);
     $('#budget-description').addEventListener('input', e => {
-      state.budgetDescription = e.target.value; save();
+      state.budgetDescription = e.target.value; saveSoon('desc');
     });
 
     // Gear: itens do orçamento (global)
@@ -2782,7 +2868,7 @@
       const inp = $(id); if (!inp) return;
       inp.addEventListener('input', () => {
         state.budgetCfg[key] = parseFloat(inp.value) || 0;
-        updateBudgetTotals(); save();
+        updateBudgetTotals(); saveSoon('cfg:' + key);
       });
     };
     bindCfg('#cfg-labor', 'laborPct');
@@ -2795,14 +2881,10 @@
   }
 
   // ---------- Gráfico ----------
-  function renderChart() {
+  function renderChart(lines) {
     const legend = $('#chart-legend'); if (!legend) return;
-    const metrics = getBudgetMetrics();
-    const data = db.budgetGlobal.items.map(it => {
-      const isAuto = it.type === 'auto' || it.type === 'auto-value';
-      const qty = isAuto ? (metrics[it.src] != null ? metrics[it.src] : 0) : (state.budgetQtys[it.key] || 0);
-      return { label: it.label, val: Budget.subtotalItem(it, qty) };
-    }).filter(d => d.val > 0).sort((a, b) => b.val - a.val);
+    const data = lines.map(l => ({ label: l.label, val: l.subtotal }))
+      .filter(d => d.val > 0).sort((a, b) => b.val - a.val);
     const total = data.reduce((a, d) => a + d.val, 0);
     legend.innerHTML = '';
     if (!total) { legend.innerHTML = '<span class="budget-summary-empty">Sem dados de custo ainda.</span>'; return; }
@@ -2821,11 +2903,7 @@
   // ---------- Navegação ----------
   function initTabs() {
     $('#tabs').addEventListener('click', e => {
-      const btn = e.target.closest('.tab'); if (!btn) return;
-      $$('.tab').forEach(b => b.classList.toggle('active', b === btn));
-      const tab = btn.dataset.tab;
-      $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + tab));
-      if (tab === 'budget') renderBudget();
+      const btn = e.target.closest('.tab'); if (btn) gotoTab(btn.dataset.tab);
     });
   }
 
@@ -2835,26 +2913,23 @@
     try {
       const cache = await caches.open('projeto-corte-share');
       const res = await cache.match('shared-csv');
-      if (!res) return false;
-      const text = await res.text();
+      if (!res) return;
       let name = 'Compartilhado';
       try { name = decodeURIComponent(res.headers.get('X-File-Name') || '') || name; } catch (e) {}
-      await cache.delete('shared-csv');
-      if (text && text.trim()) { importAsProject(text, name); return true; }
+      // só apaga depois da escolha: uma recarga no meio do caminho perderia o arquivo
+      importAsProject(await res.arrayBuffer(), name, () => cache.delete('shared-csv'));
     } catch (e) {}
-    return false;
   }
   function initShareHandlers() {
     // 1) Compartilhamento (Android/Chrome): SW redireciona com ?shared=1
-    readSharedCSV().then(() => { if (location.search) history.replaceState(null, '', location.pathname); });
+    readSharedCSV().then(() => { if (location.search) window.history.replaceState(null, '', location.pathname); });
     // 2) "Abrir com" (File Handling API, desktop): recebe o arquivo direto
     if ('launchQueue' in window && window.launchQueue && 'setConsumer' in window.launchQueue) {
       window.launchQueue.setConsumer(async params => {
         if (params && params.files && params.files.length) {
           try {
             const file = await params.files[0].getFile();
-            const text = await file.text();
-            if (text && text.trim()) importAsProject(text, file.name);
+            importAsProject(await file.arrayBuffer(), file.name);
           } catch (e) {}
         }
       });
@@ -2901,6 +2976,10 @@
       else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); doRedo(); }
     });
     resetHistory();
+    // Nada digitado se perde ao sair, e a outra janela aberta é acompanhada.
+    window.addEventListener('pagehide', flushSave);
+    window.addEventListener('storage', e => { if (e.key === DB_KEY) mergeStored(); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); else mergeStored(); });
     initShareHandlers();
   }
   document.addEventListener('DOMContentLoaded', init);

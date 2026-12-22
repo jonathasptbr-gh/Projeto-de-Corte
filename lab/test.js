@@ -45,6 +45,12 @@ REAIS.forEach((cs, i) => {
   check(name, v.ok && res.unplaced.length === 0 && ms < 30000, `${(ms / 1000).toFixed(1)}s, ${res.sheets.length} chapa(s)` + (v.ok ? '' : ' · ' + v.errs[0]));
 });
 
+{ // uma peça por chapa: acima de 300 chapas as peças sumiam do resultado
+  const res = plan({ panels: [piece(120, 200, 320, 'a')], stock: [sheet(184, 274, 999)], kerf: 0.8 }, 0);
+  const n = res.sheets.reduce((a, s) => a + s.placements.length, 0);
+  check('320 portas, uma por chapa', n === 320 && !res.unplaced.length, `${n} peças em ${res.sheets.length} chapas`);
+}
+
 // ---------- 3. validade: projetos aleatórios com tudo misturado ----------
 let seed = 20250;
 const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
@@ -61,6 +67,33 @@ for (let n = 0; n < TOTAL; n++) {
   if (!v.ok) { bad++; first = first || v.errs[0] + ' em ' + JSON.stringify(cs); }
 }
 check(`${TOTAL} projetos aleatórios (vários tamanhos, veio, estoque limitado, kerf)`, !bad, bad ? `${bad} inválidos; ${first}` : '');
+
+// ---------- 4. leitura do CSV ----------
+const CSV = load('csv.js', 'CSV');
+const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), JSON.stringify(got) === JSON.stringify(want) ? '' : JSON.stringify(got));
+eq('números: milhar, decimal e dinheiro', ['1.250,00', '1,250.00', '12,5', '1.25', '1.250.000', 'R$ 1.250,90'].map(x => CSV.toNumber(x)).concat(CSV.toNumber('1.250', { money: true })),
+  [1250, 1250, 12.5, 1.25, 1250000, 1250.9, 1250]);
+{
+  const p = CSV.parse('C,L,Q,Material,NOME,Enabled,Grain direction,Top band,Left band,Bottom band,Right band,Ordem\n100,50,2,MDF,Porta,true,v,,1,,,1\n90,40,1,MDF,Lado,true,,,,,x,2').panels;
+  eq('"Grain direction" não vira fita', p.map(x => [x.grain, x.bands.left, x.bands.right]), [['v', true, false], ['', false, true]]);
+}
+{
+  const r = CSV.parse('sep=;\nNome do material;Peça;Comprimento (mm);Largura (mm);Espessura (mm);Qtd\nOak;Lateral;700;400,5;18;2\nOak;Ruim;;400;18;1\nOak;Zero;700;400;18;0');
+  eq('medidas em mm e nome da peça', r.panels.map(x => [x.name, x.material, x.length, x.width, x.thickness, x.qty]), [['Lateral', 'Oak', 70, 40.05, 18, 2]]);
+  check('linhas ignoradas geram aviso', r.warnings.length === 2, r.warnings.join(' | '));
+}
+eq('separador por tabulação', CSV.parse('Comprimento\tLargura\tQtd\n70\t40\t3').panels.map(x => [x.length, x.width, x.qty]), [[70, 40, 3]]);
+eq('fita e "sem material" vão e voltam', CSV.parse('C;L;Material;Top band;Left band;Right band\n70;40;Sem material;45 #8a5a2b;não;x').panels.map(x => [x.material, x.bands]),
+  [['', { top: { w: 45, color: '#8a5a2b' }, left: false, bottom: false, right: true }]]);
+eq('arquivo do Excel em Windows-1252', CSV.decode(Buffer.from('Peça;Armário', 'latin1')), 'Peça;Armário');
+eq('arquivo em UTF-8', CSV.decode(Buffer.from('Peça;Armário')), 'Peça;Armário');
+
+// ---------- 5. fita do orçamento ----------
+{
+  const Budget = load('budget.js', 'Budget');
+  const door = (x, y, w, h) => ({ sheets: [{ material: 'm', cuts: 0, placements: [{ x, y, w, h, realW: w, realH: h, bands: { left: { w: 22, color: '#ffffff', len: 200 }, right: { w: 22, color: '#ffffff', len: 200 } } }] }] });
+  eq('fita não muda se a peça sair girada', [door(0, 0, 40, 200), door(0, 0, 200, 40)].map(d => Budget.metricsFromPlan(d).band22WhiteRaw), [4, 4]);
+}
 
 console.log(failed ? `\n${failed} teste(s) falharam` : '\nTudo certo');
 process.exit(failed ? 1 : 0);

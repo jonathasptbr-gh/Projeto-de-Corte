@@ -480,8 +480,7 @@
     let remaining = items.slice();
     const sheets = [], unplaced = [];
     const cap = sheetCap(o);
-    let guard = 0;
-    while (remaining.length && guard++ < 300) {
+    while (remaining.length) { // cada volta encaixa ao menos uma peça ou sai
       if (sheets.length >= cap) { unplaced.push.apply(unplaced, remaining); break; } // estoque esgotado
       let best = null;
       for (const ok of Object.keys(ORDERS)) {
@@ -746,9 +745,9 @@
     let remaining = base.sort((a, b) => crossOf(b) - crossOf(a) || alongOf(b) - alongOf(a));
     const sheets = [], unplaced = [];
     const cap = sheetCap(o);
-    let sheet = null, crossCursor = 0, guard = 0;
+    let sheet = null, crossCursor = 0;
     const openSheet = () => { sheet = newSheet(remaining[0].__mat, W, H, sheets.length + 1); sheets.push(sheet); crossCursor = 0; };
-    while (remaining.length && guard++ < 5000) {
+    while (remaining.length) { // cada volta abre chapa, encaixa ou descarta uma peça
       if (!sheet) {
         if (sheets.length >= cap) { unplaced.push.apply(unplaced, remaining); break; } // estoque esgotado
         openSheet();
@@ -1300,6 +1299,20 @@
     plain:  { freeArea: false, remnants: true },   // sem encaixe em posição solta
     simple: { freeArea: false, remnants: false },  // layout como saiu do empacotador
   };
+  // Uma consolidação pode esvaziar uma chapa e devolvê-la ao estoque: tenta nela as
+  // peças que tinham ficado de fora. Devolve as que continuam sem lugar.
+  function reuseFreed(sheets, unplaced, o) {
+    if (!unplaced.length || !o.sizesOf) return unplaced;
+    const byMat = {}, left = [];
+    unplaced.forEach(it => (byMat[it.__mat] = byMat[it.__mat] || []).push(it));
+    Object.keys(byMat).forEach(mat => {
+      const sizes = (o.sizesOf[mat] || []).map(sz => Object.assign({}, sz, {
+        qty: sz.qty - sheets.filter(s => s.material === mat && s.size === sz.id).length }));
+      const res = runCascade(byMat[mat], sizes, o, (it, W, H) => packStrips(it, W, H, o, STRIP_CFGS[0]));
+      sheets.push(...res.sheets); left.push(...res.unplaced);
+    });
+    return left;
+  }
   function finishPlan(baseSheets, rawUnplaced, o, variant, report) {
     report = report || function () {};
     const sheets = baseSheets.map(s => ({ ...s, placements: s.placements.map(p => ({ ...p })) }));
@@ -1312,7 +1325,7 @@
     report(0.46);
     if (variant.remnants) consolidateRemnantsSafe(sheets, o);
     report(0.78);
-    return { sheets, unplaced };
+    return { sheets, unplaced: reuseFreed(sheets, unplaced, o) };
   }
   // Roda as variantes de finalização que fazem sentido para a prioridade e
   // devolve a melhor. Em 'area' só a completa (comportamento de sempre).
@@ -1447,6 +1460,8 @@
       const base = [], rawUnplaced = [];
       groups.forEach(g => { base.push(...g.best.sheets); rawUnplaced.push(...g.best.unplaced); });
       // Finaliza (uma ou várias variantes, conforme a prioridade) sobre cópias
+      o.sizesOf = {};
+      groups.forEach(g => { o.sizesOf[g.items[0].__mat] = g.sizes; });
       const fin = finishBest(base, rawUnplaced, o, report);
       const sheets = fin.sheets;
       // Numera por (material + nome do estoque) após a consolidação
