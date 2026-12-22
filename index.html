@@ -131,7 +131,6 @@
             <span>As peças ou opções mudaram. Toque em “Calcular plano” para atualizar o resultado.</span>
           </div>
           <div class="plan-unplaced" id="plan-unplaced" hidden></div>
-          <div class="metrics" id="plan-metrics"></div>
           <div id="plan-breakdown"></div>
           <p class="empty-hint" id="plan-empty">Clique em “Calcular plano” para gerar o aproveitamento das chapas.</p>
         </div>
@@ -198,7 +197,6 @@
             <tbody id="budget-body"></tbody>
           </table>
         </div>
-        <div class="budget-summary" id="budget-summary"></div>
       </div>
 
       <!-- Custos do serviço (tempo, mão de obra, complexidade + gráfico) -->
@@ -339,8 +337,11 @@
       // para não servir HTML novo com JS antigo em cache.
       var __hadController = !!navigator.serviceWorker.controller, __refreshing = false;
       navigator.serviceWorker.addEventListener('controllerchange', function () {
-        if (__refreshing) return; __refreshing = true;
-        if (__hadController) location.reload();
+        if (__refreshing || !__hadController) return; __refreshing = true;
+        // espera terminar o cálculo, o diálogo aberto ou o campo em edição
+        (function whenFree() {
+          if (window.appBusy && appBusy()) setTimeout(whenFree, 1500); else location.reload();
+        })();
       });
       window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').then(reg => {
         if (reg.update) setInterval(() => reg.update().catch(()=>{}), 60000); // checa atualização

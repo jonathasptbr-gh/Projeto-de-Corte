@@ -1,18 +1,13 @@
 /* ============================================================
  * optimizer.js — Plano de corte por aproveitamento (seccionadora).
  *
- * Corte guilhotinado bidimensional com heurística estilo MaxRects/
- * GuillotineBinPack + critério BSSF (Best Short Side Fit) e fusão de
- * retângulos livres. As sobras usam um MODELO DE BLOCOS: a região
- * ocupada é tratada como uma "chapa menor" (bloco no canto) e o que
- * sobra fora dela vira 1–2 retalhos inteiros grandes.
+ * Corte guilhotinado bidimensional. A busca (createSearch) monta planos
+ * com três empacotadores — tiras por knapsack (packStrips), faixas
+ * (packShelf) e encaixe guloso BSSF (packOnce/packMaxFill) — e depois
+ * desmonta e remonta partes do melhor plano enquanto houver tempo.
  *
- * Escolha da melhor estratégia:
- *   1) menos peças sem encaixe
- *   2) menos chapas
- *   3) sobras MAIORES (lexicográfico: maior retalho, depois 2º maior...)
- *   4) menos retalhos
- *   5) menos cortes
+ * Critério de escolha (better): menos peças fora, menos chapas e, daí em
+ * diante, conforme a prioridade do usuário (aproveitamento x execução).
  *
  * Eixos da chapa: x = Largura (W), y = Comprimento (H).
  * ============================================================ */
@@ -32,17 +27,17 @@
     (rows || []).forEach(s => {
       const W = s.width, H = s.length;
       if (!(W > 0 && H > 0)) return;
-      const k = W + 'x' + H;
-      if (!by[k]) by[k] = { W, H, qty: 0, grain: s.grain, name: (s.name || '').trim() };
+      const k = W + 'x' + H + '|' + (s.grain == null ? 'v' : s.grain); // veio diferente = chapa diferente
+      if (!by[k]) by[k] = { W, H, qty: 0, grain: s.grain == null ? 'v' : s.grain, name: (s.name || '').trim() };
       by[k].qty += (s.qty > 0 ? s.qty : 0);
-      if (by[k].grain == null) by[k].grain = s.grain;
       if (!by[k].name && (s.name || '').trim()) by[k].name = (s.name || '').trim();
     });
     const arr = Object.values(by).filter(z => z.qty > 0);
     arr.sort((a, b) => (a.W * a.H) - (b.W * b.H)); // menores primeiro
+    arr.forEach((z, i) => { z.id = i; });
     return arr;
   }
-  // Roda um empacotador de 1 tamanho em CASCATA pelos tamanhos do grupo (maior
+  // Roda um empacotador de 1 tamanho em CASCATA pelos tamanhos do grupo (menor
   // primeiro); o que não couber cai no próximo tamanho. runOnSize(items,W,H)
   // devolve { sheets, unplaced } respeitando o.maxSheets (definido aqui por tamanho).
   function runCascade(items, sizes, o, runOnSize) {
@@ -50,10 +45,15 @@
     const sheets = [];
     for (const sz of sizes) {
       if (!remaining.length) break;
-      o.maxSheets = (sz.qty > 0 && sz.qty !== Infinity) ? sz.qty : Infinity;
+      if (!(sz.qty > 0)) continue;
+      o.maxSheets = sz.qty;
       remaining.forEach(it => { it.__sg = sz.grain; }); // veio da chapa deste tamanho
       const res = runOnSize(remaining, sz.W, sz.H);
-      for (const s of res.sheets) { s.stockName = sz.name || ''; sheets.push(s); } // nome do estoque de origem
+      for (const s of res.sheets) {
+        s.stockName = sz.name || ''; // nome do estoque de origem
+        s.grain = sz.grain; s.size = sz.id;
+        sheets.push(s);
+      }
       remaining = res.unplaced;
     }
     return { sheets, unplaced: remaining };
@@ -61,16 +61,19 @@
 
   function expand(panels) {
     const items = [];
-    panels.forEach((p, idx) => {
+    panels.forEach(p => {
       for (let i = 0; i < p.qty; i++) {
-        items.push({ w: p.width, h: p.length, material: p.material, name: p.name, grain: p.grain, bands: p.bands || {}, srcIndex: idx });
+        items.push({ w: p.width, h: p.length, material: p.material, name: p.name, grain: p.grain, bands: p.bands || {} });
       }
     });
     return items;
   }
 
+  // Área real das peças de uma chapa (medida da peça, não do "slot").
+  const sheetArea = s => s.placements.reduce((a, p) => a + (p.realW || p.w) * (p.realH || p.h), 0);
+
   function newSheet(material, W, H, index) {
-    return { material, index, W, H, placements: [], free: [{ x: 0, y: 0, w: W, h: H }], cuts: 0 };
+    return { material, index, W, H, placements: [], free: [{ x: 0, y: 0, w: W, h: H }] };
   }
 
   // Acha o retângulo livre para a peça.
@@ -124,11 +127,10 @@
         rects.push({ x: r.x, y: r.y + usedH, w: r.w, h: remBottom });
         rects.push({ x: r.x + usedW, y: r.y, w: remRight, h: ph });
       }
-      sheet.cuts += 2;
     } else if (remRight > EPS) {
-      rects.push({ x: r.x + usedW, y: r.y, w: remRight, h: r.h }); sheet.cuts += 1;
+      rects.push({ x: r.x + usedW, y: r.y, w: remRight, h: r.h });
     } else if (remBottom > EPS) {
-      rects.push({ x: r.x, y: r.y + usedH, w: r.w, h: remBottom }); sheet.cuts += 1;
+      rects.push({ x: r.x, y: r.y + usedH, w: r.w, h: remBottom });
     }
     rects.forEach(rc => { if (rc.w > EPS && rc.h > EPS) sheet.free.push(rc); });
   }
@@ -157,6 +159,26 @@
         }
       }
     }
+  }
+
+  // Linhas de corte possíveis nas bordas das peças (início e fim de cada tira do
+  // eixo), dentro de (from, to), com as peças de cada lado.
+  function cutLines(items, axis, from, to) {
+    const dim = axis === 'x' ? 'w' : 'h';
+    const strips = splitStrips(items, axis, 0), out = [];
+    const flat = [].concat(...strips);
+    let count = 0;
+    const add = at => {
+      if (at <= from + EPS || at >= to - EPS) return;
+      if (out.length && Math.abs(out[out.length - 1].at - at) < 1e-6) return;
+      out.push({ at, before: flat.slice(0, count), after: flat.slice(count) });
+    };
+    strips.forEach(st => {
+      add(st[0][axis]);
+      count += st.length;
+      add(st.reduce((m, p) => Math.max(m, p[axis] + p[dim]), 0));
+    });
+    return out;
   }
 
   // Decomposição guilhotinada das SOBRAS que MAXIMIZA O MAIOR retalho único.
@@ -191,18 +213,10 @@
           res = { rects: ra.rects.concat(rb.rects), count, maxA, total };
         }
       };
-      const xs = Array.from(new Set([].concat(...items.map(p => [p.x, p.x + p.w])))).filter(X => X > x + EPS && X < x + w - EPS);
-      xs.forEach(X => {
-        if (items.every(p => p.x + p.w <= X + EPS || p.x >= X - EPS))
-          consider({ x, y, w: X - x, h, items: items.filter(p => p.x + p.w <= X + EPS) },
-                   { x: X, y, w: x + w - X, h, items: items.filter(p => p.x >= X - EPS) });
-      });
-      const ys = Array.from(new Set([].concat(...items.map(p => [p.y, p.y + p.h])))).filter(Y => Y > y + EPS && Y < y + h - EPS);
-      ys.forEach(Y => {
-        if (items.every(p => p.y + p.h <= Y + EPS || p.y >= Y - EPS))
-          consider({ x, y, w, h: Y - y, items: items.filter(p => p.y + p.h <= Y + EPS) },
-                   { x, y: Y, w, h: y + h - Y, items: items.filter(p => p.y >= Y - EPS) });
-      });
+      cutLines(items, 'x', x, x + w).forEach(c =>
+        consider({ x, y, w: c.at - x, h, items: c.before }, { x: c.at, y, w: x + w - c.at, h, items: c.after }));
+      cutLines(items, 'y', y, y + h).forEach(c =>
+        consider({ x, y, w, h: c.at - y, items: c.before }, { x, y: c.at, w, h: y + h - c.at, items: c.after }));
       if (!res) res = { rects: [], count: 0, maxA: 0, total: 0 }; // peça preenche a região
       memo.set(key, res);
       return res;
@@ -247,22 +261,10 @@
       if (w <= EPS || h <= EPS) return;
       if (!items.length) { out.push({ x, y, w, h }); return; }
       const cands = [];
-      const xs = Array.from(new Set([].concat(...items.map(p => [p.x, p.x + p.w])))).filter(X => X > x + EPS && X < x + w - EPS);
-      xs.forEach(X => {
-        if (items.every(p => p.x + p.w <= X + EPS || p.x >= X - EPS)) {
-          const left = items.filter(p => p.x + p.w <= X + EPS);
-          const right = items.filter(p => p.x >= X - EPS);
-          cands.push({ a: { x, y, w: X - x, h, items: left }, b: { x: X, y, w: x + w - X, h, items: right } });
-        }
-      });
-      const ys = Array.from(new Set([].concat(...items.map(p => [p.y, p.y + p.h])))).filter(Y => Y > y + EPS && Y < y + h - EPS);
-      ys.forEach(Y => {
-        if (items.every(p => p.y + p.h <= Y + EPS || p.y >= Y - EPS)) {
-          const top = items.filter(p => p.y + p.h <= Y + EPS);
-          const bot = items.filter(p => p.y >= Y - EPS);
-          cands.push({ a: { x, y, w, h: Y - y, items: top }, b: { x, y: Y, w, h: y + h - Y, items: bot } });
-        }
-      });
+      cutLines(items, 'x', x, x + w).forEach(c =>
+        cands.push({ a: { x, y, w: c.at - x, h, items: c.before }, b: { x: c.at, y, w: x + w - c.at, h, items: c.after } }));
+      cutLines(items, 'y', y, y + h).forEach(c =>
+        cands.push({ a: { x, y, w, h: c.at - y, items: c.before }, b: { x, y: c.at, w, h: y + h - c.at, items: c.after } }));
       if (!cands.length) return;
       const emptyArea = c => [c.a, c.b].reduce((s, r) => s + (r.items.length ? 0 : r.w * r.h), 0);
       const biggestEmpty = c => [c.a, c.b].reduce((m, r) => Math.max(m, r.items.length ? 0 : r.w * r.h), 0);
@@ -392,14 +394,13 @@
             const jt = list[ids[placed]];
             const dj = dimsOf(jt);
             const rW = fit.rotated ? dj.ah : dj.aw, rH = fit.rotated ? dj.aw : dj.ah;
-            target.placements.push({ x: r.x + cc * (fw + k), y: r.y + rr * (fh + k), w: fw, h: fh, realW: rW, realH: rH, name: jt.name, rotated: fit.rotated, bands: jt.bands });
+            target.placements.push({ x: r.x + cc * (fw + k), y: r.y + rr * (fh + k), w: fw, h: fh, realW: rW, realH: rH, name: jt.name, rotated: fit.rotated, bands: jt.bands, it: jt });
             if (placed > 0) done[ids[placed]] = true;
             placed++;
           }
         }
         const usedCols = Math.min(cols, total), usedRows = Math.ceil(total / cols);
         splitRect(target, fit.rectIdx, usedCols * fw + (usedCols - 1) * k, usedRows * fh + (usedRows - 1) * k, k, splitPref);
-        target.cuts += (usedRows - 1) + usedRows * (usedCols - 1);
         // Devolve ao pool o espaço vazio no final da última fileira incompleta.
         // Só ocorre quando há mais de uma fileira e ela não está cheia;
         // com uma fileira só, o splitRect já libera o espaço à direita.
@@ -409,14 +410,11 @@
           if (uw > EPS && fh > EPS) target.free.push({ x: r.x + lastRowCount * (fw + k), y: r.y + (usedRows - 1) * (fh + k), w: uw, h: fh });
         }
       } else {
-        target.placements.push({ x: r.x, y: r.y, w: fw, h: fh, realW, realH, name: it.name, rotated: fit.rotated, bands: it.bands });
+        target.placements.push({ x: r.x, y: r.y, w: fw, h: fh, realW, realH, name: it.name, rotated: fit.rotated, bands: it.bands, it });
         splitRect(target, fit.rectIdx, fw, fh, o.kerf, splitPref);
       }
       mergeFree(target.free); // consolida a lista livre (estilo GuillotineBinPack)
     }
-    // Durante a BUSCA usa a decomposição rápida (gulosa); o resultado final
-    // recebe a decomposição ótima (maior retalho) em refineOffcuts().
-    sheets.forEach(s => { s.free = freeGreedy(s, o); s.cuts = countGuillotineCuts(s.W, s.H, s.placements); });
     return { sheets, unplaced };
   }
 
@@ -453,7 +451,7 @@
         for (let rr = 0; rr < rows && placed < total; rr++) for (let cc = 0; cc < cols && placed < total; cc++) {
           const dj = dimsOf(list[ids[placed]]);
           const rW = fit.rotated ? dj.ah : dj.aw, rH = fit.rotated ? dj.aw : dj.ah;
-          sheet.placements.push({ x: r.x + cc * (fw + k), y: r.y + rr * (fh + k), w: fw, h: fh, realW: rW, realH: rH, name: list[ids[placed]].name, rotated: fit.rotated, bands: list[ids[placed]].bands });
+          sheet.placements.push({ x: r.x + cc * (fw + k), y: r.y + rr * (fh + k), w: fw, h: fh, realW: rW, realH: rH, name: list[ids[placed]].name, rotated: fit.rotated, bands: list[ids[placed]].bands, it: list[ids[placed]] });
           if (placed > 0) done[ids[placed]] = true;
           placed++;
         }
@@ -465,7 +463,7 @@
           if (uw > EPS && fh > EPS) sheet.free.push({ x: r.x + lastRowCount * (fw + k), y: r.y + (usedRows - 1) * (fh + k), w: uw, h: fh });
         }
       } else {
-        sheet.placements.push({ x: r.x, y: r.y, w: fw, h: fh, realW, realH, name: it.name, rotated: fit.rotated, bands: it.bands });
+        sheet.placements.push({ x: r.x, y: r.y, w: fw, h: fh, realW, realH, name: it.name, rotated: fit.rotated, bands: it.bands, it });
         splitRect(sheet, fit.rectIdx, fw, fh, o.kerf, splitPref);
       }
       mergeFree(sheet.free);
@@ -482,8 +480,7 @@
     let remaining = items.slice();
     const sheets = [], unplaced = [];
     const cap = sheetCap(o);
-    let guard = 0;
-    while (remaining.length && guard++ < 300) {
+    while (remaining.length) { // cada volta encaixa ao menos uma peça ou sai
       if (sheets.length >= cap) { unplaced.push.apply(unplaced, remaining); break; } // estoque esgotado
       let best = null;
       for (const ok of Object.keys(ORDERS)) {
@@ -496,210 +493,12 @@
       }
       if (!best || !best.sheet.placements.length) { unplaced.push.apply(unplaced, remaining); break; }
       best.sheet.index = sheets.length + 1;
-      best.sheet.free = freeGreedy(best.sheet, o);
-      best.sheet.cuts = countGuillotineCuts(best.sheet.W, best.sheet.H, best.sheet.placements);
       sheets.push(best.sheet);
       remaining = best.rest;
     }
     return { sheets, unplaced };
   }
 
-  // ---- BUSCA EM ÁRVORE (beam search) estilo PackingSolver ----------------
-  // Em vez de colocar cada peça de forma gulosa (1 escolha), explora MUITAS
-  // sequências de colocação em paralelo: a cada peça, ramifica sobre
-  // (retângulo livre × rotação × orientação do corte) e mantém as melhores
-  // `beamWidth` soluções parciais. Isso encontra os "empilhamentos" alinhados
-  // que a heurística gulosa não enxerga. É anytime: quanto maior beamWidth /
-  // mais ordens testadas, melhor — sem teto de tempo.
-  function packBeam(items, W, H, o, opts) {
-    opts = opts || {};
-    const beamWidth = opts.beamWidth || 200;
-    const maxCandRects = opts.maxCandRects || 6;
-    const splitPrefs = opts.splitPrefs || ['maxrect', 'wide', 'tall'];
-    const order = opts.order || items;
-    const cap = sheetCap(o);
-    const k = o.kerf;
-
-    const dimsOf = it => {
-      let pw = it.w, ph = it.h;
-      const g = grainOrient(it, o);
-      if (g.swap) { const t = pw; pw = ph; ph = t; }
-      return { pw, ph, allowRotate: g.allowRotate };
-    };
-    // clone barato: placements são imutáveis (compartilha), só free muda
-    const cloneSheet = s => ({ material: s.material, index: s.index, W: s.W, H: s.H, placements: s.placements.slice(), free: s.free.map(r => ({ x: r.x, y: r.y, w: r.w, h: r.h })), cuts: s.cuts });
-    const cloneState = st => ({ sheets: st.sheets.map(cloneSheet), unplaced: st.unplaced.slice() });
-
-    // guia parcial: na mesma profundidade a área colocada é igual; discrimina
-    // por menos chapas → maior retalho livre → menos fragmentação.
-    const freeStats = st => {
-      let maxR = 0, sumSq = 0, frag = 0;
-      st.sheets.forEach(s => s.free.forEach(r => { const a = r.w * r.h; if (a > maxR) maxR = a; sumSq += a * a; if (Math.min(r.w, r.h) >= 5) frag++; }));
-      return { maxR, sumSq, frag };
-    };
-    const cmp = (a, b) => {
-      if (a.unplaced.length !== b.unplaced.length) return a.unplaced.length - b.unplaced.length;
-      if (a.sheets.length !== b.sheets.length) return a.sheets.length - b.sheets.length;
-      if (Math.abs(a._fs.maxR - b._fs.maxR) > 1e-6) return b._fs.maxR - a._fs.maxR;
-      if (Math.abs(a._fs.sumSq - b._fs.sumSq) > 1) return b._fs.sumSq - a._fs.sumSq;
-      return a._fs.frag - b._fs.frag;
-    };
-
-    function expand(st, d) {
-      const it = order[d];
-      const { pw, ph, allowRotate } = dimsOf(it);
-      const children = [];
-      st.sheets.forEach((s, si) => {
-        const cands = [];
-        s.free.forEach((r, ri) => {
-          if (pw <= r.w + 1e-6 && ph <= r.h + 1e-6) cands.push({ ri, fw: pw, fh: ph, rot: false, waste: Math.min(r.w - pw, r.h - ph) });
-          if (allowRotate && ph <= r.w + 1e-6 && pw <= r.h + 1e-6) cands.push({ ri, fw: ph, fh: pw, rot: true, waste: Math.min(r.w - ph, r.h - pw) });
-        });
-        cands.sort((a, b) => a.waste - b.waste);
-        for (let ci = 0; ci < cands.length && ci < maxCandRects; ci++) {
-          const c = cands[ci];
-          for (const pref of splitPrefs) {
-            const ns = cloneState(st);
-            const sheet = ns.sheets[si];
-            const r = sheet.free[c.ri];
-            sheet.placements.push({ x: r.x, y: r.y, w: c.fw, h: c.fh, realW: c.fw, realH: c.fh, name: it.name, rotated: c.rot, bands: it.bands });
-            splitRect(sheet, c.ri, c.fw, c.fh, k, pref);
-            mergeFree(sheet.free);
-            children.push(ns);
-          }
-        }
-      });
-      // abrir uma chapa nova (o guia penaliza +1 chapa, então só "vence" quando preciso)
-      const fitsNew = (pw <= W + 1e-6 && ph <= H + 1e-6) || (allowRotate && ph <= W + 1e-6 && pw <= H + 1e-6);
-      if (fitsNew && st.sheets.length < cap) { // só abre chapa se houver estoque
-        const ns = cloneState(st);
-        const sheet = newSheet(it.__mat, W, H, ns.sheets.length + 1);
-        const rot = !(pw <= W + 1e-6 && ph <= H + 1e-6);
-        const fw = rot ? ph : pw, fh = rot ? pw : ph;
-        sheet.placements.push({ x: 0, y: 0, w: fw, h: fh, realW: fw, realH: fh, name: it.name, rotated: rot, bands: it.bands });
-        splitRect(sheet, 0, fw, fh, k, splitPrefs[0]);
-        mergeFree(sheet.free);
-        ns.sheets.push(sheet);
-        children.push(ns);
-      }
-      if (children.length === 0) { // não coube em nenhuma chapa aberta nem há estoque
-        const ns = cloneState(st); ns.unplaced.push(it); children.push(ns);
-      }
-      return children;
-    }
-
-    let beam = [{ sheets: [], unplaced: [] }];
-    beam[0]._fs = freeStats(beam[0]);
-    for (let d = 0; d < order.length; d++) {
-      let next = [];
-      for (const st of beam) { const ch = expand(st, d); for (const c of ch) next.push(c); }
-      if (!next.length) break;
-      next.forEach(s => { s._fs = freeStats(s); });
-      next.sort(cmp);
-      beam = next.slice(0, beamWidth);
-    }
-    // seleção final pela métrica REAL (score/better), finalizando as sobras
-    let best = null, bestScore = null;
-    for (const st of beam) {
-      st.sheets.forEach(s => { s.free = freeGreedy(s, o); s.cuts = countGuillotineCuts(s.W, s.H, s.placements); });
-      const res = { sheets: st.sheets, unplaced: st.unplaced };
-      const sc = score(res, o);
-      if (better(sc, bestScore, o.weights, o.priority)) { best = res; bestScore = sc; }
-    }
-    return best || { sheets: [], unplaced: items.slice() };
-  }
-
-  // Beam search que ENCHE UMA chapa ao máximo (maior área colocada). Para cada
-  // peça (em ordem fixa) ramifica em {pular} ou {colocar em retângulo r × corte},
-  // mantendo as melhores `beamWidth` soluções por área ocupada. Crama a chapa
-  // bem mais que a gulosa → menos transbordo → menos chapas no total.
-  function fillOneSheetBeam(list, W, H, o, opts) {
-    opts = opts || {};
-    const beamWidth = opts.beamWidth || 300;
-    const maxCandRects = opts.maxCandRects || 6;
-    const splitPrefs = opts.splitPrefs || ['maxrect', 'wide', 'tall'];
-    const k = o.kerf;
-    const dimsOf = it => {
-      let pw = it.w, ph = it.h;
-      const g = grainOrient(it, o);
-      if (g.swap) { const t = pw; pw = ph; ph = t; }
-      return { pw, ph, allowRotate: g.allowRotate };
-    };
-    const cloneSheet = s => ({ material: s.material, index: s.index, W: s.W, H: s.H, placements: s.placements.slice(), free: s.free.map(r => ({ x: r.x, y: r.y, w: r.w, h: r.h })), cuts: s.cuts });
-    const stats = sh => { let maxR = 0, sumSq = 0; sh.free.forEach(r => { const a = r.w * r.h; if (a > maxR) maxR = a; sumSq += a * a; }); return { maxR, sumSq }; };
-    const cmp = (a, b) => {
-      if (Math.abs(a.area - b.area) > 1e-6) return b.area - a.area;            // mais área colocada
-      if (Math.abs(a._s.maxR - b._s.maxR) > 1e-6) return b._s.maxR - a._s.maxR; // sobra mais inteira
-      return b._s.sumSq - a._s.sumSq;
-    };
-    const base = newSheet(list.length ? list[0].__mat : '', W, H, 1);
-    let beam = [{ sheet: base, area: 0, ids: [] }];
-    beam[0]._s = stats(base);
-    for (let d = 0; d < list.length; d++) {
-      const it = list[d];
-      const { pw, ph, allowRotate } = dimsOf(it);
-      const next = [];
-      for (const st of beam) {
-        // PULAR (deixa a peça para a próxima chapa) — compartilha a chapa (não muta)
-        next.push({ sheet: st.sheet, area: st.area, ids: st.ids, _s: st._s });
-        // COLOCAR
-        const cands = [];
-        st.sheet.free.forEach((r, ri) => {
-          if (pw <= r.w + 1e-6 && ph <= r.h + 1e-6) cands.push({ ri, fw: pw, fh: ph, rot: false, waste: Math.min(r.w - pw, r.h - ph) });
-          if (allowRotate && ph <= r.w + 1e-6 && pw <= r.h + 1e-6) cands.push({ ri, fw: ph, fh: pw, rot: true, waste: Math.min(r.w - ph, r.h - pw) });
-        });
-        cands.sort((a, b) => a.waste - b.waste);
-        for (let ci = 0; ci < cands.length && ci < maxCandRects; ci++) {
-          const c = cands[ci];
-          for (const pref of splitPrefs) {
-            const sh = cloneSheet(st.sheet);
-            const r = sh.free[c.ri];
-            sh.placements.push({ x: r.x, y: r.y, w: c.fw, h: c.fh, realW: c.fw, realH: c.fh, name: it.name, rotated: c.rot, bands: it.bands });
-            splitRect(sh, c.ri, c.fw, c.fh, k, pref);
-            mergeFree(sh.free);
-            const ch = { sheet: sh, area: st.area + c.fw * c.fh, ids: st.ids.concat(d) };
-            ch._s = stats(sh);
-            next.push(ch);
-          }
-        }
-      }
-      next.sort(cmp);
-      beam = next.slice(0, beamWidth);
-    }
-    const win = beam[0];
-    const placedSet = new Set(win.ids);
-    const placed = [], rest = [];
-    list.forEach((it, i) => (placedSet.has(i) ? placed : rest).push(it));
-    return { sheet: win.sheet, placed, rest };
-  }
-
-  // "Encher ao máximo" via beam: enche cada chapa com fillOneSheetBeam e segue.
-  function packMaxFillBeam(items, W, H, o, opts) {
-    let remaining = items.slice();
-    const sheets = [], unplaced = [];
-    const cap = sheetCap(o);
-    let guard = 0;
-    while (remaining.length && guard++ < 300) {
-      if (sheets.length >= cap) { unplaced.push.apply(unplaced, remaining); break; } // estoque esgotado
-      const r = fillOneSheetBeam(remaining, W, H, o, opts);
-      if (!r.sheet.placements.length) { unplaced.push.apply(unplaced, remaining); break; }
-      r.sheet.index = sheets.length + 1;
-      r.sheet.free = freeGreedy(r.sheet, o);
-      r.sheet.cuts = countGuillotineCuts(r.sheet.W, r.sheet.H, r.sheet.placements);
-      sheets.push(r.sheet);
-      remaining = r.rest;
-    }
-    return { sheets, unplaced };
-  }
-
-  // ---- GUILHOTINA EM 2 ESTÁGIOS (faixas / shelf) ------------------------
-  // Padrão de seccionadora clássico: 1º estágio corta a chapa em FAIXAS de
-  // lado a lado (todas com a altura da peça mais alta da faixa); 2º estágio
-  // corta as peças dentro da faixa. A "ponta" de cada faixa e o fundo da chapa
-  // ficam CONSOLIDADOS (uma sobra grande), em vez de pontinhas espalhadas.
-  //  axis 'v' = faixas verticais (colunas de altura cheia H, espessura=largura)
-  //  axis 'h' = faixas horizontais (tiras de largura cheia W, espessura=altura)
-  //  groupTol = agrupa alturas de faixa próximas (<= tol) → menos trim no topo
   // ---------- Empacotador por TIRAS (knapsack) ----------
   // Raciocina como quem opera a seccionadora: corta uma TIRA de lado a lado e
   // resolve, dentro dela, "quais peças enfileirar para gastar o mínimo de
@@ -712,32 +511,43 @@
   const STRIP_SCALE = 10; // trabalha em décimos de cm inteiros (kerf sem erro de float)
 
   // knapsack 1D limitado: cada peça custa (len + kerf), capacidade (cap + kerf)
-  // — assim N peças em fila gastam os N-1 cortes reais entre elas.
+  // — assim N peças em fila gastam os N-1 cortes reais entre elas. A quantidade
+  // de cada tipo é dividida em potências de 2 (1, 2, 4…), o que transforma o
+  // problema num 0/1 resolvido num vetor só. Os buffers são reaproveitados:
+  // esta função é o laço mais quente de toda a busca.
+  let kpBest = new Float64Array(0), kpMark = new Uint8Array(0);
   function stripKnapsack(cap, items, kerf) {
-    const C = cap + kerf;
-    if (C <= 0 || !items.length) return { value: 0, take: items.map(() => 0) };
-    let dp = new Float64Array(C + 1);
-    const choice = [];
-    for (let t = 0; t < items.length; t++) {
-      const cost = items[t].len + kerf, val = items[t].area, q = items[t].qty;
-      const next = new Float64Array(C + 1), cnt = new Uint8Array(C + 1);
-      for (let j = 0; j <= C; j++) {
-        let bestV = dp[j], bestK = 0;
-        for (let k = 1; k <= q; k++) {
-          const need = k * cost;
-          if (need > j) break;
-          const cand = dp[j - need] + k * val;
-          if (cand > bestV + 1e-9) { bestV = cand; bestK = k; }
-        }
-        next[j] = bestV; cnt[j] = bestK;
-      }
-      choice.push(cnt); dp = next;
+    const C = cap + kerf, take = new Array(items.length).fill(0);
+    if (C <= 0 || !items.length) return { value: 0, take };
+    const parts = [];
+    let total = 0;
+    items.forEach((it, t) => {
+      const cost = it.len + kerf;
+      let q = Math.min(it.qty, Math.floor(C / cost));
+      total += q * cost;
+      for (let k = 1; q > 0; k *= 2) { const n = Math.min(k, q); parts.push({ t, n, cost: n * cost, val: n * it.area }); q -= n; }
+    });
+    if (total <= C) { // cabe tudo na fila: nada a escolher
+      let value = 0;
+      parts.forEach(p => { take[p.t] += p.n; value += p.val; });
+      return { value, take };
     }
-    const take = new Array(items.length).fill(0);
+    const width = C + 1;
+    if (kpBest.length < width) kpBest = new Float64Array(width);
+    if (kpMark.length < width * parts.length) kpMark = new Uint8Array(width * parts.length * 2);
+    const dp = kpBest, mark = kpMark;
+    dp.fill(0, 0, width);
+    mark.fill(0, 0, width * parts.length);
+    parts.forEach((p, i) => {
+      const row = i * width;
+      for (let j = C; j >= p.cost; j--) {
+        const v = dp[j - p.cost] + p.val;
+        if (v > dp[j] + 1e-9) { dp[j] = v; mark[row + j] = 1; }
+      }
+    });
     let j = C;
-    for (let t = items.length - 1; t >= 0; t--) {
-      take[t] = choice[t][j];
-      j -= take[t] * (items[t].len + kerf);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      if (mark[i * width + j]) { take[parts[i].t] += parts[i].n; j -= parts[i].cost; }
     }
     return { value: dp[C], take };
   }
@@ -768,7 +578,7 @@
       const idxs = Array.from(byIdx.keys());
       const res = stripKnapsack(along, idxs.map(i => {
         const c = byIdx.get(i);
-        return { len: c.len, area: c.area, qty: pool[i].qty };
+        return { len: c.len, area: c.area * pool[i].bias, qty: pool[i].qty };
       }), kerf);
       if (res.value <= 0) return;
       let effT = 0;
@@ -777,7 +587,7 @@
       const density = res.value / (along * effT);
       const sc = mode === 'area' ? res.value : mode === 'thick' ? effT * 1e6 + density : density;
       if (!best || sc > best.sc + 1e-9) {
-        best = { sc, value: res.value, thickness: effT,
+        best = { sc, thickness: effT,
           picks: idxs.map((i, k) => ({ idx: i, n: res.take[k], or: byIdx.get(i) })).filter(x => x.n > 0) };
       }
     });
@@ -817,14 +627,14 @@
       if (vS && (!hS || vS.sc > hS.sc + 1e-9)) { axis = 'v'; strip = vS; }
       if (!strip) continue;
       const seq = [];
-      strip.picks.sort((a, b) => (axis === 'h' ? b.or.thick - a.or.thick : b.or.thick - a.or.thick)).forEach(p => {
+      strip.picks.sort((a, b) => b.or.thick - a.or.thick).forEach(p => {
         for (let i = 0; i < p.n; i++) seq.push(p);
         pool[p.idx].qty -= p.n;
       });
       let cursor = 0;
       seq.forEach(p => {
         const or = p.or.or;
-        const pw = axis === 'h' ? or.w : or.w, ph = axis === 'h' ? or.h : or.h;
+        const pw = or.w, ph = or.h;
         const x = axis === 'h' ? region.x + cursor : region.x;
         const y = axis === 'h' ? region.y : region.y + cursor;
         placements.push({ idx: p.idx, or, x, y });
@@ -856,17 +666,21 @@
   // expandidas e devolve { sheets, unplaced } para um tamanho de chapa.
   function packStrips(list, W, H, o, cfg) {
     const S = STRIP_SCALE;
-    const kerf = Math.round((o.kerf || 0) * S);
-    const Wi = Math.round(W * S), Hi = Math.round(H * S);
+    // Peça e kerf arredondam para CIMA e a chapa para baixo: com medidas de duas
+    // casas (27,35) o décimo só reserva um pouco mais de espaço — a peça sai na
+    // medida pedida, nunca menor.
+    const up = v => Math.ceil(v * S - 1e-6), down = v => Math.floor(v * S + 1e-6);
+    const kerf = up(o.kerf || 0);
+    const Wi = down(W), Hi = down(H);
     const cap = sheetCap(o);
     // agrupa por (medida + orientação permitida): o knapsack trabalha por tipo
     const byKey = new Map();
     list.forEach(it => {
       const g = grainOrient(it, o);
-      const w = Math.round(it.w * S), h = Math.round(it.h * S);
+      const w = up(it.w), h = up(it.h);
       const orients = g.swap ? [{ w: h, h: w }]
         : (g.allowRotate && w !== h ? [{ w, h }, { w: h, h: w }] : [{ w, h }]);
-      const k = orients.map(or => or.w + 'x' + or.h).join('|') + '#' + (it.name || '');
+      const k = it.w + 'x' + it.h + '|' + orients.length + '|' + g.swap + '#' + (it.name || '');
       if (!byKey.has(k)) byKey.set(k, { qty: 0, orients, items: [], used: 0 });
       const e = byKey.get(k);
       e.qty++; e.items.push(it);
@@ -874,7 +688,8 @@
     const pool = Array.from(byKey.values());
     const sheets = [];
     while (pool.some(e => e.qty > 0) && sheets.length < cap) {
-      const trial = pool.map(e => ({ qty: e.qty, orients: e.orients }));
+      // cfg.rand: na busca profunda, distorce o valor de cada peça para variar as tiras
+      const trial = pool.map(e => ({ qty: e.qty, orients: e.orients, bias: cfg.rand ? 1 + (cfg.rand() - 0.5) * cfg.spread : 1 }));
       const pl = stripPackSheet(Wi, Hi, trial, kerf, cfg);
       if (!pl.length) break;
       const sheet = newSheet(list[0].__mat, W, H, sheets.length + 1);
@@ -882,10 +697,11 @@
         const src = pool[p.idx];
         const it = src.items[src.used++]; // consome as unidades daquele tipo na ordem
         if (!it) return;
-        const w = p.or.w / S, h = p.or.h / S;
+        const turned = p.or.w !== up(it.w) || p.or.h !== up(it.h);
+        const w = turned ? it.h : it.w, h = turned ? it.w : it.h;
         sheet.placements.push({
           x: p.x / S, y: p.y / S, w, h, realW: w, realH: h,
-          name: it.name, rotated: Math.abs(w - it.w) > EPS, bands: it.bands,
+          name: it.name, rotated: turned, bands: it.bands, it,
         });
       });
       for (let i = 0; i < pool.length; i++) pool[i].qty = trial[i].qty;
@@ -893,7 +709,6 @@
     }
     const unplaced = [];
     pool.forEach(e => { for (let i = e.used; i < e.items.length; i++) unplaced.push(e.items[i]); });
-    sheets.forEach(s => { s.free = freeGreedy(s, o); s.cuts = countGuillotineCuts(s.W, s.H, s.placements); });
     return { sheets, unplaced };
   }
   // Variantes do empacotador por tiras testadas na busca.
@@ -903,6 +718,14 @@
       ['auto', 'h', 'v'].forEach(axisPref =>
         [false, true].forEach(seedBig => STRIP_CFGS.push({ mode, order, axisPref, seedBig })))));
 
+  // ---- GUILHOTINA EM 2 ESTÁGIOS (faixas / shelf) ------------------------
+  // Padrão de seccionadora clássico: 1º estágio corta a chapa em FAIXAS de
+  // lado a lado (todas com a altura da peça mais alta da faixa); 2º estágio
+  // corta as peças dentro da faixa. A "ponta" de cada faixa e o fundo da chapa
+  // ficam CONSOLIDADOS (uma sobra grande), em vez de pontinhas espalhadas.
+  //  axis 'v' = faixas verticais (colunas de altura cheia H, espessura=largura)
+  //  axis 'h' = faixas horizontais (tiras de largura cheia W, espessura=altura)
+  //  groupTol = agrupa alturas de faixa próximas (<= tol) → menos trim no topo
   function packShelf(items, W, H, o, opts) {
     opts = opts || {};
     const axis = opts.axis || 'v';
@@ -922,9 +745,9 @@
     let remaining = base.sort((a, b) => crossOf(b) - crossOf(a) || alongOf(b) - alongOf(a));
     const sheets = [], unplaced = [];
     const cap = sheetCap(o);
-    let sheet = null, crossCursor = 0, guard = 0;
+    let sheet = null, crossCursor = 0;
     const openSheet = () => { sheet = newSheet(remaining[0].__mat, W, H, sheets.length + 1); sheets.push(sheet); crossCursor = 0; };
-    while (remaining.length && guard++ < 5000) {
+    while (remaining.length) { // cada volta abre chapa, encaixa ou descarta uma peça
       if (!sheet) {
         if (sheets.length >= cap) { unplaced.push.apply(unplaced, remaining); break; } // estoque esgotado
         openSheet();
@@ -945,7 +768,7 @@
         const d = dimsOf(it);
         const x = axis === 'h' ? alongCursor : crossCursor;
         const y = axis === 'h' ? crossCursor : alongCursor;
-        sheet.placements.push({ x, y, w: d.pw, h: d.ph, realW: d.pw, realH: d.ph, name: it.name, rotated: false, bands: it.bands });
+        sheet.placements.push({ x, y, w: d.pw, h: d.ph, realW: d.pw, realH: d.ph, name: it.name, rotated: false, bands: it.bands, it });
         alongCursor += a + k;
         used.push(i);
       }
@@ -953,46 +776,31 @@
       crossCursor += bandCross + k;
       if (!used.length) { unplaced.push(head); remaining.shift(); } // trava de segurança
     }
-    sheets.forEach(s => { s.free = freeGreedy(s, o); s.cuts = countGuillotineCuts(s.W, s.H, s.placements); });
     return { sheets, unplaced };
   }
 
 
-  // Conta os cortes guilhotinados REAIS do layout (nº de linhas de corte de
-  // lado a lado, recursivamente). Espalhar uma tira na borda oposta gera mais
-  // cortes do que consolidá-la junto às demais — é isto que medimos aqui.
-  function countGuillotineCuts(W, H, placements) {
-    // Mínimo de cortes guilhotinados via busca com memoização: testa V e H em
-    // cada nível, filtra cortes degenerados (lado vazio = não separa peças) e
-    // escolhe o que minimiza o total — garante a contagem ótima.
-    const memo = new Map();
-    const key = items => items.map(p => p.x + ',' + p.y).sort().join('|');
-    function minCuts(items) {
-      if (items.length <= 1) return 0;
-      const k = key(items);
-      if (memo.has(k)) return memo.get(k);
-      let best = Infinity;
-      Array.from(new Set(items.map(p => p.x + p.w))).forEach(X => {
-        const L = items.filter(p => p.x + p.w <= X + EPS), R = items.filter(p => p.x >= X - EPS);
-        if (L.length && R.length && items.every(p => p.x + p.w <= X + EPS || p.x >= X - EPS))
-          best = Math.min(best, 1 + minCuts(L) + minCuts(R));
-      });
-      Array.from(new Set(items.map(p => p.y + p.h))).forEach(Y => {
-        const T = items.filter(p => p.y + p.h <= Y + EPS), B = items.filter(p => p.y >= Y - EPS);
-        if (T.length && B.length && items.every(p => p.y + p.h <= Y + EPS || p.y >= Y - EPS))
-          best = Math.min(best, 1 + minCuts(T) + minCuts(B));
-      });
-      memo.set(k, isFinite(best) ? best : 0);
-      return memo.get(k);
+  // Separa as peças em TIRAS pelas linhas que cruzam a região de ponta a ponta
+  // no eixo dado ('x' = cortes verticais, 'y' = horizontais). `gap` = vão mínimo
+  // entre tiras (kerf). Uma tira só = não há corte possível nesse eixo.
+  function splitStrips(items, axis, gap) {
+    const dim = axis === 'x' ? 'w' : 'h';
+    const s = items.slice().sort((a, b) => a[axis] - b[axis]);
+    const out = [];
+    let cur = [s[0]], end = s[0][axis] + s[0][dim];
+    for (let i = 1; i < s.length; i++) {
+      const p = s[i];
+      if (p[axis] >= end + gap - EPS) { out.push(cur); cur = [p]; end = p[axis] + p[dim]; }
+      else { cur.push(p); end = Math.max(end, p[axis] + p[dim]); }
     }
-    return minCuts(placements.slice());
+    out.push(cur);
+    return out;
   }
 
   // ---------- Custo OPERACIONAL do layout ----------
   // Área não é o único preço do plano: cada corte é uma passada na
   // seccionadora e cada GIRO de 90° é um reposicionamento (esquadro, encosto,
-  // conferência). Aqui reconstruímos a árvore de cortes na ordem de execução
-  // mais barata e medimos:
+  // conferência). Reconstruímos a árvore de cortes e medimos:
   //   cuts   — passadas de serra (inclui o refilo que solta a peça da sobra);
   //   turns  — passadas que mudam de direção em relação ao corte que gerou
   //            aquele pedaço, ou seja, giros de material na máquina;
@@ -1000,87 +808,104 @@
   //            peças", padrão da seccionadora; 4+ é layout trabalhoso).
   // O kerf entra na conta: cortar em X deixa o pedaço da direita começando em
   // X+kerf, então o vão da serra não vira "sobra a refilar".
+  //
+  // Em cada região testa só os dois eixos, sempre com TODAS as tiras do eixo;
+  // tiras vizinhas com as mesmas linhas no outro eixo também são testadas
+  // juntas (uma grade se corta em bloco). A busca exata sobre toda ordem de
+  // cortes era exponencial em grades de peças repetidas e travava o cálculo;
+  // esta dá o mesmo nº de giros em ~98% das chapas e nunca subestima.
   function guillotineCost(W, H, placements, kerf) {
+    if (!placements.length) return { cuts: 0, turns: 0, stages: 1 };
     const memo = new Map();
-    let nodes = 0;
-    const ZERO = { cuts: 0, turns: 0, depth: 0 };
-    const FAIL = { cuts: 999, turns: 999, depth: 9 };
-    const cheaper = (a, b) => !b || a.turns < b.turns || (a.turns === b.turns && a.cuts < b.cuts);
-    const join = (turned, a, b) => ({
-      cuts: 1 + a.cuts + b.cuts,
-      turns: (turned ? 1 : 0) + a.turns + b.turns,
-      depth: (turned ? 1 : 0) + Math.max(a.depth, b.depth),
-    });
+    const cheaper = (a, b) => !b || a.turns < b.turns || (a.turns === b.turns &&
+      (a.cuts < b.cuts || (a.cuts === b.cuts && a.depth < b.depth)));
     // refilos que liberam UMA peça da sobra da região em que ela está
     function trim(x, y, w, h, r, dir) {
       const vCuts = (r.x - x > EPS ? 1 : 0) + ((x + w) - (r.x + r.w) > EPS ? 1 : 0);
       const hCuts = (r.y - y > EPS ? 1 : 0) + ((y + h) - (r.y + r.h) > EPS ? 1 : 0);
-      if (!vCuts && !hCuts) return ZERO;
-      const both = vCuts > 0 && hCuts > 0;
+      if (!vCuts && !hCuts) return { cuts: 0, turns: 0, depth: 0 };
       const firstV = vCuts > 0 && (dir === 'V' || dir === '' || !hCuts);
-      const turnFirst = (dir !== '' && dir !== (firstV ? 'V' : 'H')) ? 1 : 0;
-      const turnSecond = both ? 1 : 0;
-      return { cuts: vCuts + hCuts, turns: turnFirst + turnSecond, depth: turnFirst + turnSecond };
+      const turns = ((dir !== '' && dir !== (firstV ? 'V' : 'H')) ? 1 : 0) + (vCuts && hCuts ? 1 : 0);
+      return { cuts: vCuts + hCuts, turns, depth: turns };
     }
-    function best(x, y, w, h, items, dir) {
-      if (!items.length) return ZERO;
+    // linhas de corte de uma tira no outro eixo; '' quando não há nenhuma
+    function lines(items, axis) {
+      const dim = axis === 'x' ? 'w' : 'h';
+      const st = splitStrips(items, axis, kerf);
+      return st.length < 2 ? '' : st.map(b => b.reduce((m, p) => Math.max(m, p[axis] + p[dim]), 0).toFixed(1)).join(',');
+    }
+    function cutAll(x, y, w, h, items, dir, D) {
+      const V = D === 'V', axis = V ? 'x' : 'y', dim = V ? 'w' : 'h';
+      const strips = splitStrips(items, axis, kerf);
+      if (strips.length < 2) return null;
+      const evaluate = parts => {
+        const turned = (dir !== '' && dir !== D) ? 1 : 0;
+        let cuts = parts.length - 1, turns = turned, depth = 0, pos = V ? x : y;
+        const limit = pos + (V ? w : h);
+        parts.forEach((part, i) => {
+          const end = i === parts.length - 1 ? limit : part.items.reduce((m, p) => Math.max(m, p[axis] + p[dim]), 0);
+          const force = part.grouped ? (V ? 'H' : 'V') : '';
+          const r = V ? best(pos, y, end - pos, h, part.items, D, force) : best(x, pos, w, end - pos, part.items, D, force);
+          cuts += r.cuts; turns += r.turns; depth = Math.max(depth, r.depth);
+          pos = end + kerf;
+        });
+        return { cuts, turns, depth: turned + depth };
+      };
+      const out = evaluate(strips.map(s => ({ items: s, grouped: false })));
+      const sig = strips.map(s => lines(s, V ? 'y' : 'x'));
+      const groups = [];
+      for (let i = 0; i < strips.length;) {
+        let j = i + 1;
+        if (sig[i]) while (j < strips.length && sig[j] === sig[i]) j++;
+        groups.push({ items: [].concat(...strips.slice(i, j)), grouped: j - i > 1 });
+        i = j;
+      }
+      if (groups.length > 1 && groups.length < strips.length) {
+        const g = evaluate(groups);
+        if (cheaper(g, out)) return g;
+      }
+      return out;
+    }
+    function best(x, y, w, h, items, dir, force) {
       if (items.length === 1) return trim(x, y, w, h, items[0], dir);
-      const k = [x, y, w, h].map(v => v.toFixed(1)).join(',') + '#' + dir + '#' +
-        items.map(r => r.x.toFixed(1) + ':' + r.y.toFixed(1)).sort().join('|');
-      if (memo.has(k)) return memo.get(k);
-      if (++nodes > 40000) return FAIL; // layout complicado demais: não vale o tempo
-      let out = null;
-      const xs = new Set(), ys = new Set();
-      items.forEach(r => { xs.add(r.x + r.w); ys.add(r.y + r.h); });
-      for (const X of xs) {
-        if (X <= x + EPS || X >= x + w - EPS) continue;
-        if (!items.every(r => r.x + r.w <= X + EPS || r.x >= X + kerf - EPS)) continue;
-        const L = items.filter(r => r.x + r.w <= X + EPS);
-        const R = items.filter(r => r.x >= X + kerf - EPS);
-        if (!L.length || !R.length || L.length + R.length !== items.length) continue;
-        const cand = join(dir !== '' && dir !== 'V',
-          best(x, y, X - x, h, L, 'V'), best(X + kerf, y, x + w - X - kerf, h, R, 'V'));
-        if (cheaper(cand, out)) out = cand;
-      }
-      for (const Y of ys) {
-        if (Y <= y + EPS || Y >= y + h - EPS) continue;
-        if (!items.every(r => r.y + r.h <= Y + EPS || r.y >= Y + kerf - EPS)) continue;
-        const T = items.filter(r => r.y + r.h <= Y + EPS);
-        const B = items.filter(r => r.y >= Y + kerf - EPS);
-        if (!T.length || !B.length || T.length + B.length !== items.length) continue;
-        const cand = join(dir !== '' && dir !== 'H',
-          best(x, y, w, Y - y, T, 'H'), best(x, Y + kerf, w, y + h - Y - kerf, B, 'H'));
-        if (cheaper(cand, out)) out = cand;
-      }
-      if (!out) out = FAIL;
+      const k = dir + force + w.toFixed(1) + ',' + h.toFixed(1) + '#' + items.map(r =>
+        (r.x - x).toFixed(1) + ':' + (r.y - y).toFixed(1) + ':' + r.w.toFixed(1) + ':' + r.h.toFixed(1)).join('|');
+      const hit = memo.get(k);
+      if (hit) return hit;
+      let out = force === 'H' ? null : cutAll(x, y, w, h, items, dir, 'V');
+      const b = force === 'V' ? null : cutAll(x, y, w, h, items, dir, 'H');
+      if (b && cheaper(b, out)) out = b;
+      if (!out) out = { cuts: 999, turns: 999, depth: 9 }; // não guilhotinável
       memo.set(k, out);
       return out;
     }
     const rects = placements.map(p => ({
       x: p.x, y: p.y, w: p.realW != null ? p.realW : p.w, h: p.realH != null ? p.realH : p.h,
     }));
-    const r = best(0, 0, W, H, rects, '');
+    const r = best(0, 0, W, H, rects, '', '');
     return { cuts: r.cuts, turns: r.turns, stages: r.depth + 1 };
   }
-  // Custo operacional somado de todas as chapas de um resultado.
-  function operCost(res, kerf) {
+  // Custo operacional somado de todas as chapas de um resultado. `cache`
+  // (WeakMap por chapa) só serve a quem não altera as chapas: a busca.
+  function operCost(res, kerf, cache) {
     let cuts = 0, turns = 0, stages = 0;
     res.sheets.forEach(s => {
-      const c = guillotineCost(s.W, s.H, s.placements, kerf || 0);
+      let c = cache && cache.get(s);
+      if (!c) { c = guillotineCost(s.W, s.H, s.placements, kerf || 0); if (cache) cache.set(s, c); }
       cuts += c.cuts; turns += c.turns; stages = Math.max(stages, c.stages);
     });
     return { cuts, turns, stages };
   }
 
   // Áreas das sobras reaproveitáveis (ignora fiapos), em ordem decrescente.
-  function offAreas(sheets) {
+  function offAreas(sheets, o) {
     const a = [];
-    sheets.forEach(s => s.free.forEach(r => { if (Math.min(r.w, r.h) >= 5) a.push(r.w * r.h); }));
+    sheets.forEach(s => freeGreedy(s, o).forEach(r => { if (Math.min(r.w, r.h) >= 5) a.push(r.w * r.h); }));
     a.sort((x, y) => y - x);
     return a;
   }
   function defaultWeights() {
-    return { unplaced: 10, sheets: 10, fill: 5, offcut: 5, cuts: 5 };
+    return { unplaced: 10, sheets: 10, fill: 10, offcut: 5, cuts: 5 };
   }
   // Compara a ocupação IGNORANDO a última chapa (a da sobra). Serve aos perfis
   // que aceitam ceder aproveitamento: o que não se pode perder é o enchimento
@@ -1101,20 +926,20 @@
     }
     return 0;
   }
-  // o: opções do plano. Quando a prioridade NÃO é 'area', mede também o custo
-  // operacional (giros/estágios) — cálculo extra que só se paga quando o
-  // critério de escolha vai usá-lo.
+  // Sobras (off) e custo de execução (oper) são caros e só decidem quando os
+  // critérios anteriores empatam: calculados na primeira leitura.
   function score(res, o) {
-    const sc = {
+    let off = null, oper = null;
+    return {
       sheets: res.sheets.length,
       unplaced: res.unplaced.length,
       // fração ocupada por chapa (área REAL das peças, não o slot), da mais cheia para a mais vazia
-      fills: res.sheets.map(s => s.placements.reduce((a, p) => a + (p.realW || p.w) * (p.realH || p.h), 0) / (s.W * s.H)).sort((a, b) => b - a),
-      off: offAreas(res.sheets),
-      cuts: res.sheets.reduce((a, s) => a + s.cuts, 0),
+      fills: fillProfile(res.sheets),
+      get off() {
+        return off || (off = offAreas(res.sheets, o));
+      },
+      get oper() { return oper || (oper = operCost(res, o.kerf, o.costCache)); },
     };
-    if (o && o.priority && o.priority !== 'area') sc.oper = operCost(res, o.kerf);
-    return sc;
   }
   // Compara dois resultados pelas 5 premissas, em ordem de prioridade.
   // w.X = peso 1–10: peso maior → tolerância menor → critério mais exigente.
@@ -1137,7 +962,6 @@
     // 2b. Custo de execução — antes do aproveitamento em 'simple';
     // em 'balanced' entra depois, como desempate das chapas cheias.
     const operCmp = () => {
-      if (!a.oper || !b.oper) return 0;
       if (a.oper.turns !== b.oper.turns) return a.oper.turns < b.oper.turns ? 1 : -1;
       if (a.oper.stages !== b.oper.stages) return a.oper.stages < b.oper.stages ? 1 : -1;
       if (a.oper.cuts !== b.oper.cuts) return a.oper.cuts < b.oper.cuts ? 1 : -1;
@@ -1170,11 +994,8 @@
     const a0 = a.off[0] || 0, b0 = b.off[0] || 0;
     const offFactor = 0.01 + (10 - w.offcut) * (0.29 / 9);
     if (Math.abs(a0 - b0) > Math.max(a0, b0) * offFactor) return a0 > b0;
-    // 5. Menos cortes — só decide quando os demais estão empatados
-    // (peso 10→qualquer diff conta; peso 1→ignora diferenças ≤20 cortes)
-    const cutsTol = Math.round((10 - w.cuts) * (20 / 9));
-    if (Math.abs(a.cuts - b.cuts) > cutsTol) return a.cuts < b.cuts;
-    return false;
+    // 5. Execução mais simples — só decide quando os demais estão empatados
+    return operCmp() > 0;
   }
 
   // Recalcula as sobras do resultado final com a decomposição ÓTIMA (maior
@@ -1187,6 +1008,14 @@
     });
   }
 
+  // A peça, na orientação em que já está, respeita o veio desta outra chapa?
+  function grainAllows(p, sheet, o) {
+    const it = p.it;
+    if (!it || !it.grain) return true;
+    const g = grainOrient({ grain: it.grain, __sg: sheet.grain }, o);
+    return g.allowRotate || Math.abs((p.realW || p.w) - (g.swap ? it.h : it.w)) < EPS;
+  }
+
   // Tenta encaixar peças não-posicionadas nas sobras guilhotinadas das chapas
   // existentes, usando guillotineOffcutsGreedy para revelar espaços contíguos
   // que o splitRect runtime tinha fragmentado. Opera sobre cópias das chapas
@@ -1197,19 +1026,20 @@
     let madeProgress = true;
     while (madeProgress && remaining.length) {
       madeProgress = false;
-      for (let i = remaining.length - 1; i >= 0; i--) {
+      for (let i = remaining.length - 1; i >= 0 && inTime(o); i--) {
         const it = remaining[i];
-        const gr = grainOrient(it, o);
-        const pw = gr.swap ? it.h : it.w, ph = gr.swap ? it.w : it.h;
         for (const sheet of sheets) {
-          if (it.__mat && sheet.material !== it.__mat) continue;
+          if (sheet.material !== it.__mat) continue;
+          it.__sg = sheet.grain; // o veio depende da chapa de destino
+          const gr = grainOrient(it, o);
+          const pw = gr.swap ? it.h : it.w, ph = gr.swap ? it.w : it.h;
           const free = freeGreedy(sheet, o);
           const f = findFit({ free }, pw, ph, gr.allowRotate, 'bssf');
           if (f) {
             const fw = f.rotated ? ph : pw, fh = f.rotated ? pw : ph;
-            const realW = f.rotated ? it.h : it.w, realH = f.rotated ? it.w : it.h;
+            const realW = fw, realH = fh;
             const r = free[f.rectIdx];
-            sheet.placements.push({ x: r.x, y: r.y, w: fw, h: fh, realW, realH, name: it.name, rotated: f.rotated, bands: it.bands });
+            sheet.placements.push({ x: r.x, y: r.y, w: fw, h: fh, realW, realH, name: it.name, rotated: Math.abs(fw - it.w) > EPS, bands: it.bands, it });
             remaining.splice(i, 1);
             madeProgress = true;
             break;
@@ -1217,7 +1047,6 @@
         }
       }
     }
-    sheets.forEach(s => { s.cuts = countGuillotineCuts(s.W, s.H, s.placements); });
     return remaining;
   }
 
@@ -1227,11 +1056,9 @@
   // ficarem vazias após a consolidação. Muta o array `sheets` em lugar.
   function consolidateSheets(sheets, o) {
     if (sheets.length < 2) return sheets;
-    const fillRate = s => s.placements.length
-      ? s.placements.reduce((a, p) => a + (p.realW || p.w) * (p.realH || p.h), 0) / (s.W * s.H)
-      : 0;
+    const fillRate = s => sheetArea(s) / (s.W * s.H);
     let madeProgress = true;
-    while (madeProgress) {
+    while (madeProgress && inTime(o)) {
       madeProgress = false;
       // Acha a chapa menos cheia
       let minFill = Infinity, srcIdx = -1;
@@ -1246,9 +1073,10 @@
       const targets = sheets.filter((_, i) => i !== srcIdx && sheets[i].material === src.material)
                             .sort((a, b) => fillRate(b) - fillRate(a));
       if (!targets.length) break;
-      for (let i = src.placements.length - 1; i >= 0; i--) {
+      for (let i = src.placements.length - 1; i >= 0 && inTime(o); i--) {
         const p = src.placements[i];
         for (const tgt of targets) {
+          if (!grainAllows(p, tgt, o)) continue;
           // usa a decomposição ÓTIMA (guillotineOffcuts) — a mesma que o SVG
           // exibe como sobras — para encontrar a maior região contígua possível
           const free = freeExact(tgt, o);
@@ -1267,51 +1095,17 @@
     for (let i = sheets.length - 1; i >= 0; i--) {
       if (!sheets[i].placements.length) sheets.splice(i, 1);
     }
-    sheets.forEach(s => { s.cuts = countGuillotineCuts(s.W, s.H, s.placements); });
     return sheets;
   }
 
-  // Verifica se um conjunto de placements em W×H é compatível com corte
-  // guilhotinado puro: existe alguma sequência de cortes de lado a lado que
-  // os separa recursivamente. Diferente de guillotineOffcuts (que decompõe a
-  // SOBRA), esta função decide se o layout COMPLETO é guilhotinável.
-  function isGuillotineFeasible(W, H, placements) {
-    if (placements.length <= 1) return true;
-    const memo = new Map();
-    const key = ps => ps.map(p => p.x.toFixed(1) + ',' + p.y.toFixed(1)).sort().join('|');
-    function ok(x, y, w, h, items) {
-      if (items.length <= 1) return true;
-      const k = x.toFixed(1) + '|' + y.toFixed(1) + '|' + w.toFixed(1) + '|' + h.toFixed(1) + '|' + key(items);
-      if (memo.has(k)) return memo.get(k);
-      let res = false;
-      const xs = new Set(), ys = new Set();
-      items.forEach(p => { xs.add(p.x); xs.add(p.x + p.w); ys.add(p.y); ys.add(p.y + p.h); });
-      outer: {
-        for (const X of xs) {
-          if (X <= x + EPS || X >= x + w - EPS) continue;
-          if (items.every(p => p.x + p.w <= X + EPS || p.x >= X - EPS)) {
-            const L = items.filter(p => p.x + p.w <= X + EPS);
-            const R = items.filter(p => p.x >= X - EPS);
-            if (L.length && R.length && ok(x, y, X - x, h, L) && ok(X, y, x + w - X, h, R)) {
-              res = true; break outer;
-            }
-          }
-        }
-        for (const Y of ys) {
-          if (Y <= y + EPS || Y >= y + h - EPS) continue;
-          if (items.every(p => p.y + p.h <= Y + EPS || p.y >= Y - EPS)) {
-            const T = items.filter(p => p.y + p.h <= Y + EPS);
-            const B = items.filter(p => p.y >= Y - EPS);
-            if (T.length && B.length && ok(x, y, w, Y - y, T) && ok(x, Y, w, y + h - Y, B)) {
-              res = true; break outer;
-            }
-          }
-        }
-      }
-      memo.set(k, res);
-      return res;
-    }
-    return ok(0, 0, W, H, placements.slice());
+  // O layout COMPLETO admite corte guilhotinado puro? Qualquer corte válido
+  // serve: tirar peças de um layout guilhotinável não o torna inviável, então
+  // não há o que desfazer — sem retrocesso, sem explosão.
+  function isGuillotineFeasible(items, kerf) {
+    if (items.length <= 1) return true;
+    let st = splitStrips(items, 'x', kerf);
+    if (st.length < 2) st = splitStrips(items, 'y', kerf);
+    return st.length > 1 && st.every(s => isGuillotineFeasible(s, kerf));
   }
 
   // Tenta mover peças da chapa menos cheia para chapas mais cheias testando
@@ -1322,11 +1116,9 @@
   // retângulo isolado é grande o suficiente, mas a UNIÃO da sobra tem espaço.
   function consolidateByFreeArea(sheets, o) {
     if (sheets.length < 2) return;
-    const fillRate = s => s.placements.length
-      ? s.placements.reduce((a, p) => a + (p.realW || p.w) * (p.realH || p.h), 0) / (s.W * s.H)
-      : 0;
+    const fillRate = s => sheetArea(s) / (s.W * s.H);
     let madeProgress = true;
-    while (madeProgress) {
+    while (madeProgress && inTime(o)) {
       madeProgress = false;
       let srcIdx = -1, minFill = Infinity;
       for (let i = 0; i < sheets.length; i++) {
@@ -1340,9 +1132,10 @@
         .filter((_, i) => i !== srcIdx && sheets[i].material === src.material)
         .sort((a, b) => fillRate(b) - fillRate(a));
       if (!targets.length) break;
-      for (let pi = src.placements.length - 1; pi >= 0; pi--) {
+      for (let pi = src.placements.length - 1; pi >= 0 && inTime(o); pi--) {
         const p = src.placements[pi];
         for (const tgt of targets) {
+          if (!grainAllows(p, tgt, o)) continue;
           // Posições candidatas: bordas das peças existentes JÁ AFASTADAS do
           // kerf — encostar na borda de uma peça não é posição válida, a serra
           // ainda vai comer `k` ali.
@@ -1353,17 +1146,17 @@
           const yArr = Array.from(ys).sort((a, b) => a - b);
           let placed = false;
           xloop: for (const x of xArr) {
-            if (x + p.w > tgt.W + EPS) continue;
+            if (x + p.w > tgt.W + 1e-6) continue;
             for (const y of yArr) {
-              if (y + p.h > tgt.H + EPS) continue;
+              if (y + p.h > tgt.H + 1e-6) continue;
               // 1. Sem sobreposição E com folga de kerf: só há conflito quando
               // as peças se cruzam nos DOIS eixos considerando a margem da
               // serra. Vão de exatamente k é permitido (é o corte entre elas).
               if (tgt.placements.some(q =>
-                x < q.x + q.w + k - EPS && x + p.w + k > q.x + EPS &&
-                y < q.y + q.h + k - EPS && y + p.h + k > q.y + EPS)) continue;
+                x < q.x + q.w + k - 1e-6 && x + p.w + k > q.x + 1e-6 &&
+                y < q.y + q.h + k - 1e-6 && y + p.h + k > q.y + 1e-6)) continue;
               // 2. Layout completo (peças antigas + nova) ainda é guilhotinável
-              if (!isGuillotineFeasible(tgt.W, tgt.H, tgt.placements.concat([{ x, y, w: p.w, h: p.h }]))) continue;
+              if (!isGuillotineFeasible(tgt.placements.concat([{ x, y, w: p.w, h: p.h }]), k)) continue;
               tgt.placements.push({ ...p, x, y });
               src.placements.splice(pi, 1);
               madeProgress = true;
@@ -1378,7 +1171,6 @@
     for (let i = sheets.length - 1; i >= 0; i--) {
       if (!sheets[i].placements.length) sheets.splice(i, 1);
     }
-    sheets.forEach(s => { s.free = freeExact(s, o); s.cuts = countGuillotineCuts(s.W, s.H, s.placements); });
   }
 
 
@@ -1400,7 +1192,7 @@
 
     let madeProgress = true;
     let guard = 0;
-    while (madeProgress && guard++ < 100) {
+    while (madeProgress && guard++ < 100 && inTime(o)) {
       madeProgress = false;
 
       outer: for (let si = 0; si < sheets.length; si++) {
@@ -1419,8 +1211,9 @@
           // Sobras disponíveis no destino (decomposição ótima)
           const tgtFree = freeExact(tgt, o);
 
-          for (let pi = 0; pi < src.placements.length; pi++) {
+          for (let pi = 0; pi < src.placements.length && inTime(o); pi++) {
             const p = src.placements[pi];
+            if (!grainAllows(p, tgt, o)) continue;
 
             // Encaixa a peça nas sobras do destino (sem rotação — orientação já fixada)
             const f = findFit({ free: tgtFree }, p.w, p.h, false, 'bssf');
@@ -1430,7 +1223,7 @@
             const newTgtPlacements = tgt.placements.concat([{ ...p, x: r.x, y: r.y }]);
 
             // Verifica que o novo layout do destino é guilhotinável
-            if (!isGuillotineFeasible(tgt.W, tgt.H, newTgtPlacements)) continue;
+            if (!isGuillotineFeasible(newTgtPlacements, o.kerf)) continue;
 
             // Simula o retalho máximo do par após a troca
             const simTgt = { W: tgt.W, H: tgt.H, placements: newTgtPlacements };
@@ -1456,18 +1249,13 @@
     for (let i = sheets.length - 1; i >= 0; i--) {
       if (!sheets[i].placements.length) sheets.splice(i, 1);
     }
-
-    sheets.forEach(s => {
-      s.free = freeGreedy(s, o);
-      s.cuts = countGuillotineCuts(s.W, s.H, s.placements);
-    });
   }
 
   // Ocupação de cada chapa (área real das peças / área da chapa), da mais cheia
   // para a mais vazia — a mesma métrica do critério 3 do `better()`.
   function fillProfile(sheets) {
     return sheets
-      .map(s => s.placements.reduce((a, p) => a + (p.realW || p.w) * (p.realH || p.h), 0) / (s.W * s.H))
+      .map(s => sheetArea(s) / (s.W * s.H))
       .sort((a, b) => b - a);
   }
   // consolidateRemnants com trava de aceitação: ele persegue o MAIOR RETALHO,
@@ -1494,92 +1282,13 @@
     // Reverte: devolve as chapas e os placements originais.
     sheets.length = 0;
     snapSheets.forEach((s, i) => { s.placements = snapPlacements[i]; sheets.push(s); });
-    sheets.forEach(s => {
-      s.free = freeGreedy(s, o);
-      s.cuts = countGuillotineCuts(s.W, s.H, s.placements);
-    });
-  }
-
-  // todas as suas peças numa única. Quando consolidateSheets falha porque não
-  // existe espaço contíguo suficiente no layout atual, um re-empacotamento
-  // completo deste subconjunto de peças pode descobrir um arranjo que cabe numa
-  // só chapa. As peças são reconstruídas a partir dos placements (realW×realH)
-  // com grain='v'/sg='v' para fixar a orientação efetiva sem rotação extra.
-  function repackMerge(sheets, o) {
-    if (sheets.length < 2) return;
-    const fillRate = s => s.placements.length
-      ? s.placements.reduce((a, p) => a + (p.realW || p.w) * (p.realH || p.h), 0) / (s.W * s.H)
-      : 0;
-    // Pares compatíveis (mesmo material + dimensão), do menor fill combinado ao maior.
-    const cands = [];
-    for (let i = 0; i < sheets.length; i++) {
-      for (let j = i + 1; j < sheets.length; j++) {
-        const a = sheets[i], b = sheets[j];
-        if (a.material !== b.material) continue;
-        if (Math.abs(a.W - b.W) > EPS || Math.abs(a.H - b.H) > EPS) continue;
-        cands.push({ i, j, combined: fillRate(a) + fillRate(b) });
-      }
-    }
-    cands.sort((a, b) => a.combined - b.combined);
-    for (const { i, j } of cands) {
-      const sA = sheets[i], sB = sheets[j];
-      const items = [];
-      [sA, sB].forEach(s => s.placements.forEach(p => items.push({
-        w: p.realW || p.w, h: p.realH || p.h,
-        material: s.material, name: p.name,
-        grain: 'v', bands: p.bands || {},
-        __mat: s.material, __sg: 'v',
-      })));
-      const ro = Object.assign({}, o);
-      const res = packGroup(items, sA.W, sA.H, ro, sA.material, 1);
-      if (res && !res.unplaced.length && res.sheets.length === 1) {
-        const ns = res.sheets[0];
-        ns.material = sA.material;
-        ns.stockName = (fillRate(sB) >= fillRate(sA) ? sB : sA).stockName || '';
-        ns.free = freeGreedy(ns, o);
-        ns.cuts = countGuillotineCuts(ns.W, ns.H, ns.placements);
-        sheets.splice(j, 1);
-        sheets.splice(i, 1);
-        sheets.push(ns);
-        return;
-      }
-    }
-  }
-
-  function packGroup(items, W, H, o, matName, maxSheets) {
-    items.forEach(it => it.__mat = matName);
-    o.maxSheets = (maxSheets != null && maxSheets > 0) ? maxSheets : Infinity; // teto de chapas (estoque)
-    annotateGroups(items, GROUP_TOL); // peças similares (<=5cm) usam a maior medida
-    let best = null, bestScore = null;
-    const consider = res => { const sc = score(res, o); if (better(sc, bestScore, o.weights, o.priority)) { best = res; bestScore = sc; } };
-    for (const key of Object.keys(ORDERS)) {
-      const list = items.slice().sort(ORDERS[key]);
-      for (const pref of ['maxrect', 'wide', 'tall']) {
-        for (const mode of ['bssf', 'tl', 'baf']) {
-          for (const place of ['first', 'best']) {
-            for (const block of [false, true]) for (const gr of [false, true]) consider(packOnce(list, W, H, o, pref, mode, place, block, gr));
-          }
-        }
-      }
-    }
-    consider(packMaxFill(items, W, H, o)); // "encher ao máximo antes de abrir outra"
-    // guilhotina em 2 estágios (faixas) — consolida pontas/fundo numa sobra grande
-    for (const axis of ['v', 'h']) for (const gt of [0, GROUP_TOL]) {
-      for (const key of Object.keys(ORDERS)) consider(packShelf(items, W, H, o, { axis, groupTol: gt, order: items.slice().sort(ORDERS[key]) }));
-    }
-    // busca em árvore (beam) — só quando pedida (o.beamWidth); o one-shot
-    // padrão fica instantâneo. Acha combinações que a gulosa não vê.
-    if (o.beamWidth) {
-      for (const key of Object.keys(ORDERS)) {
-        const list = items.slice().sort(ORDERS[key]);
-        consider(packBeam(items, W, H, o, { order: list, beamWidth: o.beamWidth }));
-        consider(packMaxFillBeam(list, W, H, o, { beamWidth: o.beamWidth }));
-      }
-    }
-    return best;
   }
 
   // ---------- Finalização ----------
+  // Teto do acabamento. As etapas mexem em uma peça por vez e deixam o plano
+  // válido a cada movimento, então podem parar em qualquer ponto.
+  const FINISH_MS = 3000;
+  const inTime = o => !o.deadline || Date.now() < o.deadline;
   // As consolidações são o que dá o acabamento do plano — e também o que pode
   // COMPLICAR o corte: consolidateByFreeArea encaixa peças em posições soltas
   // (ganha área, custa estágios de guilhotina) e consolidateRemnants remaneja
@@ -1590,9 +1299,23 @@
     plain:  { freeArea: false, remnants: true },   // sem encaixe em posição solta
     simple: { freeArea: false, remnants: false },  // layout como saiu do empacotador
   };
+  // Uma consolidação pode esvaziar uma chapa e devolvê-la ao estoque: tenta nela as
+  // peças que tinham ficado de fora. Devolve as que continuam sem lugar.
+  function reuseFreed(sheets, unplaced, o) {
+    if (!unplaced.length || !o.sizesOf) return unplaced;
+    const byMat = {}, left = [];
+    unplaced.forEach(it => (byMat[it.__mat] = byMat[it.__mat] || []).push(it));
+    Object.keys(byMat).forEach(mat => {
+      const sizes = (o.sizesOf[mat] || []).map(sz => Object.assign({}, sz, {
+        qty: sz.qty - sheets.filter(s => s.material === mat && s.size === sz.id).length }));
+      const res = runCascade(byMat[mat], sizes, o, (it, W, H) => packStrips(it, W, H, o, STRIP_CFGS[0]));
+      sheets.push(...res.sheets); left.push(...res.unplaced);
+    });
+    return left;
+  }
   function finishPlan(baseSheets, rawUnplaced, o, variant, report) {
     report = report || function () {};
-    const sheets = baseSheets.map(s => ({ ...s, placements: s.placements.slice() }));
+    const sheets = baseSheets.map(s => ({ ...s, placements: s.placements.map(p => ({ ...p })) }));
     report(0.08);
     const unplaced = backfillUnplaced(sheets, rawUnplaced.slice(), o);
     report(0.22);
@@ -1600,19 +1323,20 @@
     report(0.34);
     if (variant.freeArea) consolidateByFreeArea(sheets, o);
     report(0.46);
-    let prev;
-    do { prev = sheets.length; repackMerge(sheets, o); } while (sheets.length < prev);
-    report(0.66);
     if (variant.remnants) consolidateRemnantsSafe(sheets, o);
     report(0.78);
-    return { sheets, unplaced };
+    return { sheets, unplaced: reuseFreed(sheets, unplaced, o) };
   }
   // Roda as variantes de finalização que fazem sentido para a prioridade e
   // devolve a melhor. Em 'area' só a completa (comportamento de sempre).
   function finishBest(baseSheets, rawUnplaced, o, report) {
-    const names = (!o.priority || o.priority === 'area') ? ['full'] : ['full', 'plain', 'simple'];
+    // a mais leve primeiro: se o tempo acabar, ao menos ela está pronta
+    const names = (!o.priority || o.priority === 'area') ? ['full'] : ['simple', 'plain', 'full'];
     let best = null, bestScore = null;
+    o = Object.assign({}, o, { costCache: null }); // aqui as chapas mudam
+    const t0 = Date.now();
     names.forEach((n, i) => {
+      o.deadline = t0 + FINISH_MS * (i + 1) / names.length;
       const res = finishPlan(baseSheets, rawUnplaced, o, FINISH_VARIANTS[n],
         f => report(((i + f) / names.length) * 0.78));
       const sc = score(res, o);
@@ -1621,207 +1345,158 @@
     return best;
   }
 
-  function optimize(panels, stockList, options) {
-    const o = Object.assign({ kerf: 0, considerMaterial: true, considerGrain: true, allowRotate: true, weights: defaultWeights(), priority: 'area' }, options);
-    const items = expand(panels);
-    const groups = {};
-    items.forEach(it => { const key = o.considerMaterial ? it.material : '__all__'; (groups[key] = groups[key] || []).push(it); });
-
-    function sizesFor(material) {
-      // só chapas com ESTE material; material vazio não conta (fora do cálculo)
-      const rows = stockList.filter(s => o.considerMaterial && s.material && s.material === material);
-      return aggregateSizes(rows);
-    }
-
-    const sheets = [], unplaced = [];
-    Object.keys(groups).forEach(material => {
-      const sizes = sizesFor(material);
-      const matName = o.considerMaterial ? material : 'Geral';
-      // cascata: chapas menores primeiro; o que sobra cai no próximo tamanho
-      const res = runCascade(groups[material], sizes, o, (items, W, H) => packGroup(items, W, H, o, matName, o.maxSheets));
-      res.sheets.forEach(s => sheets.push(s));
-      res.unplaced.forEach(u => unplaced.push(u));
-    });
-    const fin = finishBest(sheets, unplaced, o, function () {});
-    sheets.length = 0; fin.sheets.forEach(x => sheets.push(x));
-    const finalUnplaced = fin.unplaced;
-    // numera por (material + nome do estoque) após consolidação
-    const perKey = {};
-    sheets.forEach(s => { const k = s.material + '|' + (s.stockName || ''); (perKey[k] = perKey[k] || []).push(s); });
-    Object.keys(perKey).forEach(k => perKey[k].forEach((s, i) => { s.index = i + 1; }));
-    refineOffcuts(sheets); // decomposição ótima das sobras (só no resultado final)
-
-    const byMaterial = {};
-    sheets.forEach(s => {
-      const m = byMaterial[s.material] || (byMaterial[s.material] = { sheets: 0, pieces: 0, area: 0, usedArea: 0, cuts: 0 });
-      m.sheets++; m.cuts += s.cuts; m.area += s.W * s.H;
-      s.placements.forEach(p => { m.pieces++; m.usedArea += (p.realW || p.w) * (p.realH || p.h); });
-    });
-
-    return { sheets, unplaced: finalUnplaced, byMaterial };
-  }
-
-  // ---- Busca CONTÍNUA: testa estratégias em passos, guardando o melhor de
-  // cada material. O app chama step() em lotes e renderiza quando melhora;
-  // pode pausar a qualquer momento e usar o melhor plano até então. ----
+  // ---- Busca: testa estratégias em passos curtos, guardando o melhor plano de
+  // cada material. Quem chama step() decide quando parar; result() entrega o
+  // melhor até então. Duas fases:
+  //   rápida   — lista fixa de estratégias (tiras, faixas, encaixe guloso);
+  //   profunda — desmonta 1 a 3 chapas do melhor plano e as remonta com tiras
+  //              sorteadas, ficando com o resultado quando ele melhora. É ela que
+  //              elimina chapas e encaixa peças que a lista fixa deixa de fora.
   function createSearch(panels, stockList, options) {
     const o = Object.assign({ kerf: 0, considerMaterial: true, considerGrain: true, allowRotate: true, weights: defaultWeights(), priority: 'area' }, options);
-    const items = expand(panels);
+    o.costCache = new WeakMap();
     const groupsMap = {};
-    items.forEach(it => { const key = o.considerMaterial ? it.material : '__all__'; (groupsMap[key] = groupsMap[key] || []).push(it); });
-    function sizesFor(material) {
-      // só chapas com ESTE material; material vazio não conta (fora do cálculo)
-      const rows = stockList.filter(s => o.considerMaterial && s.material && s.material === material);
-      return aggregateSizes(rows);
-    }
+    expand(panels).forEach(it => { const key = o.considerMaterial ? it.material : '__all__'; (groupsMap[key] = groupsMap[key] || []).push(it); });
     const groups = Object.keys(groupsMap).map(material => {
-      const sizes = sizesFor(material); // 1+ tamanhos de chapa (maior primeiro)
+      const items = groupsMap[material];
+      // só chapas com ESTE material; material vazio não conta (fora do cálculo)
+      const sizes = aggregateSizes(stockList.filter(s => !o.considerMaterial || (s.material && s.material === material)));
       const matName = o.considerMaterial ? material : 'Geral';
-      groupsMap[material].forEach(it => { it.__mat = matName; it.__sg = (sizes[0] && sizes[0].grain) || 'v'; });
-      annotateGroups(groupsMap[material], GROUP_TOL);
-      return { items: groupsMap[material], sizes, best: null, bestScore: null };
+      items.forEach(it => { it.__mat = matName; });
+      annotateGroups(items, GROUP_TOL); // peças similares (<=5cm) usam a maior medida
+      return { items, sizes, best: { sheets: [], unplaced: items }, bestScore: null, ref: null };
     });
 
-    const orderKeys = Object.keys(ORDERS);
-    const prefs = ['maxrect', 'wide', 'tall'], modes = ['bssf', 'tl', 'baf'], places = ['first', 'best'];
-    const combos = [];
-    for (const ok of orderKeys) for (const pref of prefs) for (const mode of modes) for (const place of places) for (const block of [false, true]) for (const gr of [false, true]) combos.push({ ok, pref, mode, place, block, gr });
-    const totalDet = combos.length;
-    // fase BEAM (busca profunda anytime, estilo PackingSolver): largura cresce
-    // a cada passada. Roda DEPOIS das combinações rápidas → o plano bom aparece
-    // já; o beam só refina. Cada passada é um step() (a tela atualiza entre elas).
-    const beamSchedule = [];
-    for (const wgt of [48, 128, 320, 700]) for (const ok of orderKeys) beamSchedule.push({ wgt, ok });
-    let beamIdx = 0;
+    // Fica com o plano `res` se ele for melhor. A tolerância de aproveitamento do
+    // better() não é transitiva: aceitando "só 3% pior, mas mais simples" várias
+    // vezes seguidas o plano escorregaria sem limite. Por isso g.ref guarda a
+    // melhor ocupação já vista e nada fica além da tolerância abaixo DELA.
+    const slack = o.priority === 'simple' ? 0.08 : o.priority === 'balanced' ? 0.03 : 0;
+    function offer(g, res) {
+      const sc = score(res, o), b = g.bestScore;
+      const take = () => { g.best = res; g.bestScore = sc; return true; };
+      if (!b || sc.unplaced !== b.unplaced || sc.sheets !== b.sheets) {
+        if (b && !better(sc, b, o.weights, o.priority)) return false;
+        g.ref = sc.fills;
+        return take();
+      }
+      if (slack) {
+        if (cmpFillsHead(sc.fills, g.ref, slack) < 0) return false;
+        if (cmpFillsHead(sc.fills, g.ref, 1e-6) > 0) {
+          g.ref = sc.fills;
+          if (cmpFillsHead(b.fills, g.ref, slack) < 0) return take();
+        }
+      }
+      return better(sc, b, o.weights, o.priority) ? take() : false;
+    }
 
+    // ---- fase rápida: lista fixa, uma estratégia por passo e por material ----
+    const orderKeys = Object.keys(ORDERS);
+    const prefs = ['maxrect', 'wide', 'tall'], modes = ['bssf', 'tl', 'baf'];
+    const strategies = [(it, W, H) => packMaxFill(it, W, H, o)];
+    STRIP_CFGS.forEach(cfg => strategies.push((it, W, H) => packStrips(it, W, H, o, cfg)));
+    for (const axis of ['v', 'h']) for (const groupTol of [0, GROUP_TOL]) for (const ok of orderKeys)
+      strategies.push((it, W, H) => packShelf(it, W, H, o, { axis, groupTol, order: it.slice().sort(ORDERS[ok]) }));
+    for (const ok of orderKeys) for (const pref of prefs) for (const mode of modes) for (const place of ['first', 'best']) for (const block of [false, true]) for (const gr of [false, true])
+      strategies.push((it, W, H) => packOnce(it.slice().sort(ORDERS[ok]), W, H, o, pref, mode, place, block, gr));
+    const totalDet = strategies.length * groups.length;
+    let detIdx = 0;
+
+    // ---- fase profunda ----
     let rng = 2463534242;
     function rand() { rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5; rng >>>= 0; return rng / 4294967296; }
-    function shuffle(arr) { const a = arr.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); const t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
     const pick = a => a[Math.floor(rand() * a.length)];
+    function shuffle(arr) { const a = arr.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); const t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
+    let deepIdx = 0;
 
-    let detIdx = 0, stepCount = 0, sinceImprove = 0, maxFillDone = false;
-
-    // Aplica um combo em CASCATA pelos tamanhos do grupo (packOnce por tamanho).
-    function tryOn(g, c) {
-      const res = runCascade(g.items, g.sizes, o, (it, W, H) => packOnce(it.slice().sort(ORDERS[c.ok]), W, H, o, c.pref, c.mode, c.place, c.block, c.gr));
-      const sc = score(res, o);
-      if (better(sc, g.bestScore, o.weights, o.priority)) { g.best = res; g.bestScore = sc; return true; }
-      return false;
+    function rebuild(g) {
+      const { sheets, unplaced } = g.best;
+      if (!sheets.length) return false;
+      // escolhe as chapas a desmontar; metade das vezes inclui a mais vazia
+      const n = Math.min(sheets.length, 1 + Math.floor(rand() * 3) || 1);
+      const chosen = new Set();
+      if (rand() < 0.5) {
+        const use = sheets.map(s => sheetArea(s) / (s.W * s.H));
+        chosen.add(use.indexOf(Math.min(...use)));
+      }
+      while (chosen.size < n) chosen.add(Math.floor(rand() * sheets.length));
+      const keep = sheets.filter((_, i) => !chosen.has(i)), out = sheets.filter((_, i) => chosen.has(i));
+      const pool = unplaced.concat(...out.map(s => s.placements.map(p => p.it)));
+      // estoque disponível: o que as chapas desmontadas devolvem + o que nunca foi
+      // usado (tamanho maior que os desmontados só se há peça de fora)
+      const maxId = Math.max(...out.map(s => s.size));
+      const sizes = g.sizes.map(sz => Object.assign({}, sz, {
+        qty: (sz.id <= maxId || unplaced.length) ? sz.qty - keep.filter(s => s.size === sz.id).length : 0,
+      }));
+      let run;
+      if (rand() < 0.8) {
+        const cfg = Object.assign({}, pick(STRIP_CFGS), { rand, spread: pick([0.1, 0.3, 0.6, 1]) });
+        if (rand() < 0.7) cfg.mode = 'density';
+        run = (it, W, H) => packStrips(it, W, H, o, cfg);
+      } else {
+        const ok = pick(orderKeys), mix = rand() < 0.75, pref = pick(prefs), mode = pick(modes), block = rand() < 0.5;
+        run = (it, W, H) => {
+          const list = it.slice().sort(ORDERS[ok]);
+          return packOnce(mix ? shuffle(list) : list, W, H, o, pref, mode, 'best', block, false);
+        };
+      }
+      const res = runCascade(pool, sizes, o, run);
+      return offer(g, { sheets: keep.concat(res.sheets), unplaced: res.unplaced });
     }
 
     function step() {
-      let improved = false;
-      if (!maxFillDone) {
-        // 1º passo: "encher ao máximo" + guilhotina em faixas (2 estágios)
-        maxFillDone = true;
-        for (const g of groups) {
-          const tryRes = res => { const sc = score(res, o); if (better(sc, g.bestScore, o.weights, o.priority)) { g.best = res; g.bestScore = sc; improved = true; } };
-          tryRes(runCascade(g.items, g.sizes, o, (it, W, H) => packMaxFill(it, W, H, o)));
-          // empacotador por tiras (knapsack) — costuma encher melhor a 1ª chapa
-          // e dá layouts de poucos estágios de guilhotina
-          for (const cfg of STRIP_CFGS)
-            tryRes(runCascade(g.items, g.sizes, o, (it, W, H) => packStrips(it, W, H, o, cfg)));
-          for (const axis of ['v', 'h']) for (const gt of [0, GROUP_TOL]) for (const ok of Object.keys(ORDERS))
-            tryRes(runCascade(g.items, g.sizes, o, (it, W, H) => packShelf(it, W, H, o, { axis, groupTol: gt, order: it.slice().sort(ORDERS[ok]) })));
-        }
-        stepCount++;
-        if (improved) sinceImprove = 0; else sinceImprove++;
-        return { improved, converged: false, det: detIdx, totalDet, step: stepCount, sinceImprove };
+      if (!groups.length) return { improved: false, det: 0, totalDet: 0, fast: false };
+      if (detIdx < totalDet) {
+        const g = groups[detIdx % groups.length], run = strategies[Math.floor(detIdx / groups.length)];
+        detIdx++;
+        return { improved: offer(g, runCascade(g.items, g.sizes, o, run)), det: detIdx, totalDet, fast: true };
       }
-      if (detIdx < combos.length) {
-        const c = combos[detIdx++];
-        for (const g of groups) { if (tryOn(g, c)) improved = true; }
-      } else if (beamIdx < beamSchedule.length) {
-        // fase BEAM: busca em árvore (uma passada por step)
-        const job = beamSchedule[beamIdx++];
-        for (const g of groups) {
-          let r = runCascade(g.items, g.sizes, o, (it, W, H) => packBeam(it, W, H, o, { order: it.slice().sort(ORDERS[job.ok]), beamWidth: job.wgt }));
-          let sc = score(r, o);
-          if (better(sc, g.bestScore, o.weights, o.priority)) { g.best = r; g.bestScore = sc; improved = true; }
-          r = runCascade(g.items, g.sizes, o, (it, W, H) => packMaxFillBeam(it.slice().sort(ORDERS[job.ok]), W, H, o, { beamWidth: job.wgt }));
-          sc = score(r, o);
-          if (better(sc, g.bestScore, o.weights, o.priority)) { g.best = r; g.bestScore = sc; improved = true; }
-        }
-      } else {
-        // reinícios aleatórios: embaralha a ordem + combo aleatório
-        const c = { pref: pick(prefs), mode: pick(modes), place: pick(places), block: rand() < 0.5, gr: rand() < 0.5 };
-        const ok = pick(orderKeys), useShuffle = rand() < 0.75;
-        for (const g of groups) {
-          const res = runCascade(g.items, g.sizes, o, (it, W, H) => {
-            const base = it.slice().sort(ORDERS[ok]);
-            return packOnce(useShuffle ? shuffle(base) : base, W, H, o, c.pref, c.mode, c.place, c.block, c.gr);
-          });
-          const sc = score(res, o);
-          if (better(sc, g.bestScore, o.weights, o.priority)) { g.best = res; g.bestScore = sc; improved = true; }
-        }
-      }
-      stepCount++;
-      if (improved) sinceImprove = 0; else sinceImprove++;
-      // convergiu: terminou as fases determinística + beam e estagnou por MUITOS
-      // passos (busca longa; o usuário pode pausar a qualquer momento).
-      const converged = detIdx >= combos.length && beamIdx >= beamSchedule.length && sinceImprove >= 3000;
-      return { improved, converged, det: detIdx, totalDet, step: stepCount, sinceImprove, beam: { idx: beamIdx, total: beamSchedule.length } };
+      return { improved: rebuild(groups[deepIdx++ % groups.length]), det: detIdx, totalDet, fast: false };
     }
 
-    // onStage(frac) — callback opcional de progresso (0..1) da finalização. Cada
-    // etapa do pós-processamento reporta seu avanço para que a barra de progresso
-    // continue fluindo durante esta fase pesada (antes ela ficava sem sinal).
+    // onStage(frac) — callback opcional de progresso (0..1) da finalização.
     function result(onStage) {
       const report = typeof onStage === 'function' ? onStage : function () {};
       const base = [], rawUnplaced = [];
-      // Copia os sheets para não corromper g.best ao fazer backfill/consolidação
-      groups.forEach(g => {
-        if (!g.best) return;
-        g.best.sheets.forEach(s => base.push({ ...s, placements: s.placements.slice() }));
-        g.best.unplaced.forEach(u => rawUnplaced.push(u));
-      });
-      // Finaliza (uma ou várias variantes, conforme a prioridade) e fica com a melhor
+      groups.forEach(g => { base.push(...g.best.sheets); rawUnplaced.push(...g.best.unplaced); });
+      // Finaliza (uma ou várias variantes, conforme a prioridade) sobre cópias
+      o.sizesOf = {};
+      groups.forEach(g => { o.sizesOf[g.items[0].__mat] = g.sizes; });
       const fin = finishBest(base, rawUnplaced, o, report);
-      const sheets = fin.sheets, unplaced = fin.unplaced;
-      report(0.78);
-      // Numera após consolidação (chapas podem ter sido removidas/reordenadas)
-      const perMat = {};
-      sheets.forEach(s => { const k = s.material + '|' + (s.stockName || ''); (perMat[k] = perMat[k] || []).push(s); });
-      Object.keys(perMat).forEach(k => perMat[k].forEach((s, i) => { s.index = i + 1; }));
+      const sheets = fin.sheets;
+      // Numera por (material + nome do estoque) após a consolidação
+      const count = {};
+      sheets.forEach(s => { const k = s.material + '|' + (s.stockName || ''); s.index = count[k] = (count[k] || 0) + 1; });
       report(0.82);
       refineOffcuts(sheets); // decomposição ótima das sobras (só no resultado mostrado)
       report(0.92);
       const byMaterial = {};
       sheets.forEach(s => {
         const m = byMaterial[s.material] || (byMaterial[s.material] = { sheets: 0, pieces: 0, area: 0, usedArea: 0, cuts: 0 });
+        // Cada corte de ponta a ponta divide um grupo em dois: separar N peças
+        // exige sempre N-1 cortes, em qualquer ordem (refilos não entram).
+        s.cuts = Math.max(0, s.placements.length - 1);
         m.sheets++; m.cuts += s.cuts; m.area += s.W * s.H;
-        s.placements.forEach(p => { m.pieces++; m.usedArea += (p.realW || p.w) * (p.realH || p.h); });
+        m.pieces += s.placements.length; m.usedArea += sheetArea(s);
+        delete s.size;
+        s.placements.forEach(p => { delete p.it; }); // referência interna da busca
       });
-      return { sheets, unplaced, byMaterial };
+      return { sheets, unplaced: fin.unplaced, byMaterial };
     }
 
-    // Nº de peças ainda SEM chapa no melhor de cada grupo (leitura barata — o
-    // result() completo é caro). É um teto: o pós-processamento do result()
-    // (backfill/consolidação) ainda pode encaixar algumas destas.
-    function unplacedRaw() {
-      return groups.reduce((a, g) => a + (g.best ? g.best.unplaced.length : g.items.length), 0);
-    }
-    // Destas, quantas ainda CABERIAM numa chapa vazia do grupo (respeitando o
-    // veio). Peça maior que a chapa nunca vai entrar: insistir na busca por ela
-    // é tempo jogado fora.
-    function unplacedFeasible() {
-      let n = 0;
-      groups.forEach(g => {
-        const list = g.best ? g.best.unplaced : g.items;
-        list.forEach(it => {
-          const fits = g.sizes.some(sz => {
-            const d = grainOrient({ ...it, __sg: sz.grain }, o);
-            const pw = d.swap ? it.h : it.w, ph = d.swap ? it.w : it.h;
-            return (pw <= sz.W + 1e-6 && ph <= sz.H + 1e-6)
-              || (d.allowRotate && ph <= sz.W + 1e-6 && pw <= sz.H + 1e-6);
-          });
-          if (fits) n++;
-        });
-      });
-      return n;
+    // Melhor plano até agora, sem o acabamento (leitura barata para a tela).
+    function summary() {
+      return groups.reduce((a, g) => ({ sheets: a.sheets + g.best.sheets.length, unplaced: a.unplaced + g.best.unplaced.length }), { sheets: 0, unplaced: 0 });
     }
 
-    return { step, result, totalDet, unplacedRaw, unplacedFeasible };
+    return { step, result, totalDet, summary, groups: groups.length };
+  }
+
+  // Cálculo direto, com nº fixo de passos (determinístico): usado pelo lab/.
+  function optimize(panels, stockList, options) {
+    const search = createSearch(panels, stockList, options);
+    for (let i = search.totalDet + 300; i > 0; i--) search.step();
+    return search.result();
   }
 
   global.Optimizer = { optimize, createSearch, defaultWeights, refineOffcuts, operCost, guillotineCost };

@@ -4,7 +4,7 @@
  *  - Cada peça mostra largura (lateral superior) e comprimento (esquerda),
  *    com fonte reduzida quando a peça é pequena (use zoom para ler).
  *  - Réguas externas (topo e esquerda) marcando onde a guilhotina passa; a
- *    medida de cada tira é a da MAIOR peça que sai dela (medida real, sem kerf).
+ *    medida de cada tira é a extensão real das peças dentro dela (ver stripSize).
  *  - Legenda multi-coluna no topo da chapa.
  * ============================================================ */
 (function (global) {
@@ -50,6 +50,32 @@
       colorOf[n] = c;
     });
     return colorOf;
+  }
+
+  // Nome da peça: encolhe, vira ao longo do lado maior ou é abreviado até caber
+  // nela — em peças estreitas repetidas, os nomes invadiam as vizinhas.
+  function nameLabel(name, r, fsDim) {
+    name = String(name || '').trim(); if (!name) return '';
+    const CHAR = 0.6; // largura média de um caractere, em relação à fonte
+    const short = Math.min(r.w, r.h), long = Math.max(r.w, r.h);
+    let fs = Math.max(3.2, Math.min(short * 0.2, 8));
+    // deitado sempre que couber; em pé só na peça alta e estreita
+    const vertical = r.h > r.w && r.w - fsDim * 3.4 < CHAR * fs * name.length;
+    // Estreita demais para ficar ao lado da medida do lado maior, que está no
+    // centro: o nome vai para a metade livre.
+    const tight = short < (fsDim * 1.7 + fs * 0.6) * 2;
+    const room = tight ? long / 2 - fsDim * 1.6 : (vertical ? r.h : r.w) - fsDim * 3.4;
+    fs = Math.min(fs, room / (CHAR * name.length));
+    if (fs < 2) {
+      fs = 2;
+      const n = Math.floor(room / (CHAR * fs)) - 1;
+      if (n < 2) return ''; // nem abreviado cabe — a legenda da chapa lista a peça
+      name = name.slice(0, n) + '…';
+    }
+    const at = tight ? 0.75 : 0.5;
+    const x = r.x + r.w * (vertical ? 0.5 : at), y = r.y + r.h * (vertical ? 1 - at : 0.5);
+    return `<text x="${x}" y="${y}" font-size="${fs}" text-anchor="middle" dominant-baseline="central" fill="#2a2a2a" font-weight="600" class="lbl-name"`
+      + (vertical ? ` transform="rotate(-90 ${x} ${y})"` : '') + `>${esc(name)}</text>`;
   }
 
   function sheetSVG(sheet, colorMap, showLabels, idx, minStrip) {
@@ -107,8 +133,7 @@
       const leftVal = rot ? dw : dh;
       parts.push(`<text x="${cx}" y="${pr.y + fsDim * 1.05}" font-size="${fsDim}" text-anchor="middle" fill="#555" class="lbl-dim">${fmt(topVal)}</text>`);
       parts.push(`<text x="${pr.x + fsDim * 1.05}" y="${cy}" font-size="${fsDim}" text-anchor="middle" dominant-baseline="central" fill="#555" class="lbl-dim" transform="rotate(-90 ${pr.x + fsDim * 1.05} ${cy})">${fmt(leftVal)}</text>`);
-      const fsName = Math.max(3.2, Math.min(small * 0.2, 8));
-      parts.push(`<text x="${cx}" y="${cy}" font-size="${fsName}" text-anchor="middle" dominant-baseline="central" fill="#2a2a2a" font-weight="600" class="lbl-name">${esc(p.name)}</text>`);
+      parts.push(nameLabel(p.name, pr, fsDim));
     });
 
     // Sobras reaproveitáveis
@@ -158,7 +183,7 @@
         .map(d => (axis === 'x' ? [d.x, d.x + d.w] : [d.y, d.y + d.h]))
         .sort((a, b) => a[0] - b[0]);
       let s = null, e = null;
-      iv.forEach(([a, b], i) => {
+      iv.forEach(([a, b]) => {
         if (s === null) { s = a; e = b; push(a); return; } // início do 1º bloco
         if (a < e - EPS) { e = Math.max(e, b); return; }   // sobrepõe → mesmo bloco
         push(e); s = a; e = b;

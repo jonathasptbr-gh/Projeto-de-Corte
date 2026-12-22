@@ -78,6 +78,8 @@ const balcaoOak = {
 };
 
 const REAIS = [cristaleira, escola, balcao, balcaoOak];
+// nome único por linha: é por ele que o validador confere medida e quantidade
+REAIS.forEach(cs => cs.panels.forEach((pn, i) => { pn.name = pn.name + '#' + (i + 1); }));
 
 // ---------- Aleatórios determinísticos ----------
 

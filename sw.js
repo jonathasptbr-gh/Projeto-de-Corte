@@ -1,5 +1,5 @@
 /* Service Worker — cache do app shell + recepção de CSV compartilhado. */
-const CACHE = 'projeto-corte-v136';
+const CACHE = 'projeto-corte-v138';
 const SHARE_CACHE = 'projeto-corte-share';
 const SHARE_KEY = 'shared-csv';
 const ASSETS = [
@@ -20,7 +20,9 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  // 'reload' ignora o cache HTTP do navegador: dois deploys em poucos minutos
+  // gravavam os arquivos da versão ANTERIOR sob o nome da nova.
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
@@ -31,11 +33,11 @@ self.addEventListener('activate', e => {
   );
 });
 
-// Guarda o texto do CSV compartilhado (+ nome do arquivo) para a página ler.
-async function stashShared(text, name) {
+// Guarda os bytes do CSV compartilhado (+ nome do arquivo); quem decodifica é a página.
+async function stashShared(bytes, name) {
   const c = await caches.open(SHARE_CACHE);
-  await c.put(SHARE_KEY, new Response(text, {
-    headers: { 'Content-Type': 'text/csv; charset=utf-8', 'X-File-Name': encodeURIComponent(name || '') }
+  await c.put(SHARE_KEY, new Response(bytes, {
+    headers: { 'Content-Type': 'text/csv', 'X-File-Name': encodeURIComponent(name || '') }
   }));
 }
 
@@ -49,10 +51,7 @@ self.addEventListener('fetch', e => {
       try {
         const form = await req.formData();
         const file = form.get('file') || form.get('files');
-        if (file && typeof file.text === 'function') {
-          const text = await file.text();
-          if (text && text.trim()) await stashShared(text, file.name || '');
-        }
+        if (file && file.size) await stashShared(await file.arrayBuffer(), file.name || '');
       } catch (err) { /* ignora */ }
       // volta para o app, sinalizando que há um CSV pendente
       return Response.redirect('./index.html?shared=1', 303);
@@ -68,5 +67,6 @@ self.addEventListener('fetch', e => {
   // versões (ex.: index.html novo + app.js antigo), e o JS antigo quebrava ao
   // referenciar elementos já removidos do HTML. Cada versão do SW serve apenas
   // o conjunto coerente da sua própria versão.
-  e.respondWith(caches.match(req).then(cached => cached || fetch(req)));
+  // Numa navegação a query não conta: './index.html?shared=1' é o mesmo index.html.
+  e.respondWith(caches.match(req, { ignoreSearch: req.mode === 'navigate' }).then(cached => cached || fetch(req)));
 });

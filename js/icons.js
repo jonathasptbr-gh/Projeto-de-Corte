@@ -94,7 +94,7 @@
     }
   }
 
-  global.Icons = { html, el, hydrate, has: n => !!PATHS[n] };
+  global.Icons = { html, el, hydrate };
 
   // Os <script> ficam no fim do <body>, então o HTML acima já está parseado.
   hydrate(document);
