@@ -109,7 +109,7 @@
     const dc = d.budgetCfg || {};
     const out = {
       panels: Array.isArray(d.panels) ? d.panels : e.panels,
-      stock: Array.isArray(d.stock) && d.stock.length ? d.stock : e.stock,
+      stock: Array.isArray(d.stock) ? d.stock : e.stock, // vazio é vazio: o usuário pode ter excluído tudo
       // kerf + prioridade persistem; demais configs foram removidas (ignora valores antigos)
       options: {
         kerf: (d.options && isFinite(parseFloat(d.options.kerf))) ? clampKerf(d.options.kerf) : e.options.kerf,
@@ -178,15 +178,25 @@
 
   // Dados salvos ilegíveis: guarda uma cópia antes que a próxima gravação passe
   // por cima, e avisa (um projeto estragado não impede de abrir os outros).
-  function backupBroken(raw) {
-    try { localStorage.setItem(DB_KEY + '-corrompido-' + Date.now(), raw); } catch (e) {}
-    ui.alert('Parte dos dados salvos neste aparelho está ilegível e não pôde ser aberta. Guardei uma cópia do conteúdo original antes de continuar.',
-      { title: 'Dados danificados' });
+  async function backupBroken(raw) {
+    const prefix = DB_KEY + '-corrompido-';
+    let saved = false;
+    try {
+      saved = Object.keys(localStorage).some(k => k.indexOf(prefix) === 0 && localStorage.getItem(k) === raw);
+      if (!saved) { localStorage.setItem(prefix + Date.now(), raw); saved = true; }
+    } catch (e) {}
+    const msg = 'Parte dos dados salvos neste aparelho está ilegível e não pôde ser aberta.';
+    if (saved) { ui.alert(msg + ' Guardei uma cópia do conteúdo original.', { title: 'Dados danificados' }); return; }
+    if (await ui.confirm(msg + ' Não há espaço para guardar uma cópia aqui: baixe o conteúdo original antes de continuar, porque a próxima alteração grava por cima.',
+      { title: 'Dados danificados', okText: 'Baixar cópia', cancelText: 'Descartar' })) {
+      downloadBlob(new File([raw], 'projeto-corte-dados-danificados.txt', { type: 'text/plain' }), 'projeto-corte-dados-danificados.txt', 'Cópia baixada.');
+    }
   }
 
   function load() {
     let parsed = null;
-    const raw = localStorage.getItem(DB_KEY);
+    let raw = null;
+    try { raw = localStorage.getItem(DB_KEY); } catch (e) {} // armazenamento bloqueado → abre vazio
     try { parsed = JSON.parse(raw || 'null'); } catch (e) { backupBroken(raw); }
     if (parsed && Array.isArray(parsed.projects) && parsed.projects.length) {
       db = parsed;
@@ -267,13 +277,18 @@
     saveTimer = setTimeout(flushSave, 400);
   }
   function flushSave() { if (saveTimer) save(saveTag); }
+  // Itens do orçamento valem para todos os projetos e têm data própria.
+  const touchItems = () => { db.budgetGlobal.updatedAt = Date.now(); };
 
   // ---------- Mais de uma janela aberta ----------
   // O app instalado e o site no navegador usam a mesma memória. Sem isto, a
   // última janela a gravar apagava os projetos criados na outra. O projeto aberto
   // aqui só é trocado se ninguém estiver mexendo nele.
+  let mergeTimer = 0; // há novidade da outra janela esperando esta ficar livre
   function mergeStored() {
-    let other = null;
+    clearTimeout(mergeTimer); mergeTimer = 0;
+    const busy = appBusy();
+    let skipped = false, other = null;
     try { other = JSON.parse(localStorage.getItem(DB_KEY) || 'null'); } catch (e) {}
     if (!other || !Array.isArray(other.projects) || !other.projects.length) return;
     const gone = new Set((db.deleted || []).concat(other.deleted || []));
@@ -281,26 +296,36 @@
     other.projects.forEach(o => {
       const mine = db.projects.find(p => p.id === o.id);
       if (gone.has(o.id) || (mine && o.updatedAt <= mine.updatedAt)) return;
-      if (mine && mine.id === db.activeId && appBusy()) return;
+      if (mine && mine.id === db.activeId && busy) { skipped = true; return; }
       const np = Object.assign({}, o, { data: normalizeData(o.data) });
       if (mine) db.projects[db.projects.indexOf(mine)] = np; else db.projects.push(np);
       if (o.id === db.activeId) activeChanged = true;
     });
-    const keep = db.projects.filter(p => !gone.has(p.id) || (p.id === db.activeId && appBusy()));
+    const keep = db.projects.filter(p => !gone.has(p.id) || (p.id === db.activeId && busy));
     if (!keep.length) return;
     db.projects = keep;
     db.deleted = Array.from(gone).filter(id => !keep.some(p => p.id === id)).slice(-DELETED_MAX);
-    if (other.budgetGlobal && Array.isArray(other.budgetGlobal.items) && !appBusy()) db.budgetGlobal = other.budgetGlobal;
+    const og = other.budgetGlobal;
+    if (og && Array.isArray(og.items) && (og.updatedAt || 0) > (db.budgetGlobal.updatedAt || 0)) {
+      // só espera se os próprios itens estiverem sendo editados aqui
+      if (!$('#budget-cfg-modal').hidden) skipped = true;
+      else {
+        db.budgetGlobal = og;
+        if ($('#view-budget').classList.contains('active')) (busy ? updateBudgetTotals : renderBudget)();
+      }
+    }
+    if (skipped) mergeTimer = setTimeout(mergeStored, 1000);
     if (Array.isArray(other.moduleCategories)) db.moduleCategories = other.moduleCategories;
     if (!activeProject()) { db.activeId = db.projects[0].id; activeChanged = true; }
     if (activeChanged) { state = activeProject().data; selected.clear(); renderActive(); resetHistory(); }
     if (!$('#proj-modal').hidden) renderProjectsList();
   }
-  // Há algo em andamento que uma recarga ou troca de dados interromperia?
+  // Há algo em andamento que uma recarga ou troca de dados interromperia? (o cursor
+  // esquecido num campo só conta se esta for a janela em uso)
   function appBusy() {
     const ae = document.activeElement;
     return !!(liveWorker || saveTimer || $('.modal-overlay:not([hidden])')
-      || (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') && ae.type !== 'checkbox'));
+      || (document.hasFocus() && ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') && ae.type !== 'checkbox'));
   }
   window.appBusy = appBusy; // o index.html consulta antes de recarregar numa versão nova
 
@@ -950,7 +975,7 @@
     const tdM = el('td', 'cell-mat'); tdM.appendChild(materialControl(s, v => onStockField(s, 'material', v))); tr.appendChild(tdM);
     // nome da chapa (texto livre) — diferencia chapas parecidas
     const tdNm = el('td', 'cell-name');
-    const nameInp = document.createElement('input'); nameInp.placeholder = 'Chapa'; nameInp.value = s.name || '';
+    const nameInp = document.createElement('input'); nameInp.dataset.f = 'name'; nameInp.placeholder = 'Chapa'; nameInp.value = s.name || '';
     nameInp.addEventListener('change', () => { const cap = capFirst(nameInp.value.trim()); nameInp.value = cap; onStockField(s, 'name', cap); });
     tdNm.appendChild(nameInp); tr.appendChild(tdNm);
     if (s.grain == null) s.grain = ''; // padrão: sem orientação específica
@@ -975,11 +1000,10 @@
     return tr;
   }
   function onStockField(s, f, value) {
-    const before = { key: stockKey(s), name: s.name || 'Chapa' };
     if (f === 'qty') s[f] = parseQtyField(value);
     else if (f === 'width' || f === 'length') s[f] = Math.max(0, parseNum(value));
     else s[f] = String(value).trim(); // material, nome
-    if (f === 'name') renamePlanSheets(before.key, before.name, s.name || 'Chapa');
+    if (f === 'name' && hasPlan()) { syncSheetNames(state.plan); planDirty = true; }
     save();
     if (f === 'material') { renderStock(); renderPanels(); refreshUnplaced(); }
     else afterRowEdit('stock');
@@ -991,15 +1015,17 @@
   const sizeKey = (group, w, h, grain) => [group, w, h, grain || ''].join(':');
   const stockKey = s => sizeKey(materialGroupKey(s.material), s.width, s.length, s.grain);
   const sheetKey = sh => sizeKey(sh.materialKey || '', sh.W, sh.H, sh.stockGrain);
-  // Trocar o nome da chapa não muda o plano: só atualiza o rótulo e a numeração.
-  function renamePlanSheets(key, from, to) {
-    const sheets = (state.plan && state.plan.sheets) || [];
-    let hit = false;
-    sheets.forEach(sh => { if (sheetKey(sh) === key && sh.stockName === from) { sh.stockName = to; hit = true; } });
-    if (!hit) return;
-    const n = {};
-    sheets.forEach(sh => { const k = sh.material + '|' + sh.stockName; sh.index = n[k] = (n[k] || 0) + 1; });
-    planDirty = true;
+  // O nome da chapa é só rótulo: vem sempre do estoque ATUAL, e trocá-lo (ou
+  // desfazer a troca) não desatualiza o plano. Linhas iguais: vale o 1º nome.
+  function syncSheetNames(plan) {
+    const names = {}, n = {};
+    validStock().forEach(s => { const k = stockKey(s); names[k] = names[k] || (s.name || '').trim(); });
+    plan.sheets.forEach(sh => {
+      const k = sheetKey(sh);
+      if (k in names) sh.stockName = names[k] || 'Chapa';
+      const t = sh.material + '|' + (sh.stockName || '');
+      sh.index = n[t] = (n[t] || 0) + 1;
+    });
   }
   function renderStock() {
     ensureTrailingBlank(state.stock, isBlankStock, blankStock);
@@ -1151,10 +1177,10 @@
   // Preserva budgetCfg, options, budgetQtys, budgetDescription, budgetPhoto e nome do projeto.
   async function importIntoProject(panels, targetId) {
     const target = db.projects.find(p => p.id === targetId);
-    if (!target) return;
+    if (!target) return false;
     const n = target.data.panels.filter(p => p.length > 0 && p.width > 0).length;
     if (n && !await ui.confirm(`As ${n} linha(s) de peças de “${target.name}” serão trocadas pelas do arquivo. O estoque dos materiais que continuarem é mantido.`,
-      { title: 'Substituir peças', danger: true, okText: 'Substituir' })) return;
+      { title: 'Substituir peças', danger: true, okText: 'Substituir' })) return false;
     flushSave();
     const wasActive = targetId === db.activeId; // aí dá para desfazer a importação
     clearPlanView();
@@ -1171,15 +1197,19 @@
     gotoTab('panels');
     toast('Importado em: ' + activeProject().name);
     if (!wasActive) resetHistory();
+    return true;
   }
 
   // Pergunta onde importar (projeto novo ou existente). onDone roda quando o
   // usuário escolhe ou desiste.
   function showImportDialog(panels, fileName, warnings, onDone) {
-    const entries = [['add', 'Novo projeto', '', () => importAsNewProject(panels, fileName)]];
+    const done = onDone || function () {};
+    // desistiu de substituir → volta para a lista, sem perder o arquivo
+    const into = async p => { if (await importIntoProject(panels, p.id)) done(); else showImportDialog(panels, fileName, warnings, onDone); };
+    const entries = [['add', 'Novo projeto', '', () => { importAsNewProject(panels, fileName); done(); }]];
     db.projects.slice().sort((a, b) => b.updatedAt - a.updatedAt).forEach(p => entries.push(
-      ['folder_open', p.name, projectSummary(p), () => importIntoProject(panels, p.id)]));
-    choiceDialog('Importar CSV', 'Escolha onde importar as peças:', entries, { list: warnings, onClose: onDone });
+      ['folder_open', p.name, projectSummary(p), () => into(p)]));
+    choiceDialog('Importar CSV', 'Escolha onde importar as peças:', entries, { list: warnings, onCancel: done });
   }
 
   async function importAsProject(buffer, fileName, onDone) {
@@ -1463,7 +1493,7 @@
 
   // Popup temático de escolha (mesmo padrão do "Importar CSV").
   // entries: [[ícone, título, subtítulo, ação], …]
-  // opts.list: avisos abaixo da mensagem; opts.onClose: roda ao fechar.
+  // opts.list: avisos abaixo da mensagem; opts.onCancel: fechou sem escolher.
   function choiceDialog(title, msg, entries, opts) {
     opts = opts || {};
     const ov = el('div', 'modal-overlay dialog-overlay');
@@ -1488,11 +1518,12 @@
     actions.appendChild(cancelBtn);
     card.appendChild(head); card.appendChild(body); card.appendChild(actions); ov.appendChild(card);
     document.body.appendChild(ov);
-    function close() { ov.remove(); document.removeEventListener('keydown', onKey); if (opts.onClose) opts.onClose(); }
-    cancelBtn.addEventListener('click', close);
+    function close() { ov.remove(); document.removeEventListener('keydown', onKey); }
+    function cancel() { close(); if (opts.onCancel) opts.onCancel(); }
+    cancelBtn.addEventListener('click', cancel);
     setTimeout(() => cancelBtn.focus(), 30);
-    ov.addEventListener('click', e => { if (e.target === ov) close(); });
-    function onKey(e) { if (e.key === 'Escape') { e.preventDefault(); close(); } }
+    ov.addEventListener('click', e => { if (e.target === ov) cancel(); });
+    function onKey(e) { if (e.key === 'Escape') { e.preventDefault(); cancel(); } }
     document.addEventListener('keydown', onKey);
   }
   // Formatos de exportação do projeto ATIVO.
@@ -2090,6 +2121,8 @@
     // salvos por versões antigas ainda precisam.
     if (result.sheets && !result.__refined) Optimizer.refineOffcuts(result.sheets);
 
+    syncSheetNames(result);
+
     // Cache refs before any innerHTML mutation — Android Chrome can orphan
     // sibling elements when innerHTML is set on a node in the same subtree.
     const emptyEl     = $('#plan-empty');
@@ -2336,6 +2369,7 @@
         // Entregue direto pelo worker, sem esperar animação: com a tela apagada o
         // requestAnimationFrame não roda e o plano ficaria preso lá.
         stopLiveSearch(true);
+        if (mergeTimer) mergeStored(); // a outra janela mexeu no projeto durante o cálculo
         // Trocou de projeto no meio do cálculo → não pinta o plano de outro projeto.
         if (state !== runData) { hideProgressModal(); return; }
         state.plan = relabelResult(msg.result, inp.groupLabel);
@@ -2457,7 +2491,7 @@
       if (inp) {
         const money = it.type === 'value'; // o campo é um valor em R$
         inp.addEventListener('input', () => {
-          state.budgetQtys[it.key] = Math.max(0, parseNum(inp.value, { money }));
+          state.budgetQtys[it.key] = parseNum(inp.value, { money }); // negativo = desconto
           updateBudgetTotals(); saveSoon('qty:' + it.key);
         });
         inp.addEventListener('change', () => { inp.value = numIn(state.budgetQtys[it.key]); });
@@ -2751,17 +2785,17 @@
       const j = up ? i - 1 : i + 1;
       if (j < 0 || j >= items.length) return;
       [items[i], items[j]] = [items[j], items[i]];
-      saveDb(); renderBudgetGearList();
+      touchItems(); saveDb(); renderBudgetGearList();
       if ($('#view-budget').classList.contains('active')) renderBudget();
     }));
     list.querySelectorAll('[data-lbl]').forEach(inp => inp.addEventListener('input', () => {
       items[+inp.dataset.lbl].label = inp.value;
-      saveSoon('items');
+      touchItems(); saveSoon('items');
       if ($('#view-budget').classList.contains('active')) renderBudget();
     }));
     list.querySelectorAll('[data-prc]').forEach(inp => inp.addEventListener('input', () => {
       items[+inp.dataset.prc].price = parseFloat(inp.value) || 0;
-      saveSoon('items');
+      touchItems(); saveSoon('items');
       // renderBudget (não só updateBudgetTotals) p/ refletir o preço unitário na
       // coluna "Und." da tabela, não apenas o subtotal.
       if ($('#view-budget').classList.contains('active')) renderBudget();
@@ -2771,7 +2805,7 @@
       const ok = await ui.confirm(`Remover "${items[i].label}"? Esta ação afeta todos os projetos.`, { danger: true, okText: 'Remover' });
       if (!ok) return;
       items.splice(i, 1);
-      saveDb(); renderBudgetGearList();
+      touchItems(); saveDb(); renderBudgetGearList();
       if ($('#view-budget').classList.contains('active')) renderBudget();
     }));
   }
@@ -2855,7 +2889,7 @@
     $('#budget-cfg-modal').addEventListener('click', e => { if (e.target === $('#budget-cfg-modal')) closeBudgetCfg(); });
     $('#budget-cfg-add').addEventListener('click', () => {
       db.budgetGlobal.items.push({ key: 'item_' + Date.now(), label: 'Novo item', type: 'manual', price: 0 });
-      saveDb(); renderBudgetGearList();
+      touchItems(); saveDb(); renderBudgetGearList();
       if ($('#view-budget').classList.contains('active')) renderBudget();
     });
 
@@ -2978,6 +3012,7 @@
     resetHistory();
     // Nada digitado se perde ao sair, e a outra janela aberta é acompanhada.
     window.addEventListener('pagehide', flushSave);
+    document.addEventListener('focusout', flushSave); // cada campo, um passo do desfazer
     window.addEventListener('storage', e => { if (e.key === DB_KEY) mergeStored(); });
     document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); else mergeStored(); });
     initShareHandlers();

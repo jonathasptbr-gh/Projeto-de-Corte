@@ -82,6 +82,8 @@ eq('números: milhar, decimal e dinheiro', ['1.250,00', '1,250.00', '12,5', '1.2
   eq('medidas em mm e nome da peça', r.panels.map(x => [x.name, x.material, x.length, x.width, x.thickness, x.qty]), [['Lateral', 'Oak', 70, 40.05, 18, 2]]);
   check('linhas ignoradas geram aviso', r.warnings.length === 2, r.warnings.join(' | '));
 }
+eq('"Fita dir." é a direita', CSV.parse('C;L;Fita esq.;Fita dir.\n70;40;x;\n70;40;;x').panels.map(x => [x.bands.left, x.bands.right]), [[true, false], [false, true]]);
+eq('milhar em coluna de mm', CSV.parse('Comprimento (mm);Largura (mm)\n2.750;700.000\n1.250,5;400').panels.map(x => [x.length, x.width]), [[275, 70], [125.05, 40]]);
 eq('separador por tabulação', CSV.parse('Comprimento\tLargura\tQtd\n70\t40\t3').panels.map(x => [x.length, x.width, x.qty]), [[70, 40, 3]]);
 eq('fita e "sem material" vão e voltam', CSV.parse('C;L;Material;Top band;Left band;Right band\n70;40;Sem material;45 #8a5a2b;não;x').panels.map(x => [x.material, x.bands]),
   [['', { top: { w: 45, color: '#8a5a2b' }, left: false, bottom: false, right: true }]]);

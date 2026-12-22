@@ -115,7 +115,9 @@
     if (m.top < 0) m.top = find([], ['top']);
     if (m.left < 0) m.left = find([], ['left', 'esq']);
     if (m.bottom < 0) m.bottom = find([], ['bottom', 'base', 'inferior']);
-    if (m.right < 0) m.right = find(['dir'], ['right', 'direit']);
+    if (m.right < 0) m.right = find(['dir', 'fitadir', 'bordadir'], ['right', 'direit']);
+    // outras abreviações: o nome TERMINA em "dir" ("direction" não)
+    if (m.right < 0) m.right = H.findIndex((h, i) => !used.has(i) && /dir$/.test(h));
     return m;
   }
 
@@ -126,6 +128,13 @@
     if (/^(|0|-|n|nao|não|false|falso|no)$/.test(s)) return false;
     const m = s.match(/^(22|45)(?:\s*mm)?(?:\s*(#[0-9a-f]{6}))?$/);
     return m ? { w: +m[1], color: m[2] || '' } : true;
+  }
+
+  // Medida → cm. Em coluna de mm, "2.750" é 2750 (milhar), desde que dê um
+  // tamanho possível: "700.000" é 700 com três casas decimais.
+  function measure(v, div) {
+    if (div === 10) { const t = toNumber(v, { money: true }); if (t <= 6000) return t / 10; }
+    return toNumber(v) / div;
   }
 
   // Peça desligada do plano, na exportação do app.
@@ -173,8 +182,8 @@
 
       const name = (get(cols, map.name) || '').trim() || 'Peça';
       const skip = why => warnings.push(`Linha ${r + 1} (${name}): ${why}`);
-      const c = toNumber(get(cols, map.length)) / lenDiv; // comprimento
-      const l = toNumber(get(cols, map.width)) / widDiv;  // largura
+      const c = measure(get(cols, map.length), lenDiv); // comprimento
+      const l = measure(get(cols, map.width), widDiv);  // largura
       if (!(c > 0) || !(l > 0)) { skip('medida inválida, não importada.'); continue; }
 
       const q = toNumber(get(cols, map.qty));
